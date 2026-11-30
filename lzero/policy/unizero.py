@@ -813,6 +813,7 @@ class UniZeroPolicy(MuZeroPolicy):
         # (bool) Whether to monitor extra statistics in tensorboard.
         monitor_extra_statistics=True,
         learner_replay_context=False,
+        learner_transition_context=False,
         restore_collect_history=False,
         # (bool) Whether replay-policy reanalysis should seed each MCTS root from the same
         # short observation/action context used online. Opt-in to preserve legacy targets.
@@ -847,6 +848,8 @@ class UniZeroPolicy(MuZeroPolicy):
         # However, for some environments with a fixed episode length, to ensure the accuracy of Q-value calculations,
         # we should set it to True to avoid the influence of the done flag.
         ignore_done=False,
+        # Train fixed-action segment roots with observed TD lookahead or a known terminal boundary.
+        replay_boundary_targets=False,
         # (int) How many updates(iterations) to train after collector's one collection.
         # Bigger "update_per_collect" means bigger off-policy.
         # collect data -> update policy-> collect data -> ...
@@ -1396,6 +1399,9 @@ class UniZeroPolicy(MuZeroPolicy):
         batch_for_gpt['rewards'] = target_reward_categorical[:, :-1]
         batch_for_gpt['mask_padding'] = mask_batch == 1.0  # 0 means invalid padding data
         batch_for_gpt['mask_padding'] = batch_for_gpt['mask_padding'][:, :-1]
+        if self._cfg.get('learner_transition_context', False):
+            batch_for_gpt['transition_mask'] = torch.as_tensor(current_batch[9], device=self._cfg.device, dtype=torch.bool)
+            batch_for_gpt['final_observation'] = batch_for_gpt['observations'][:, -1]
         batch_for_gpt['observations'] = batch_for_gpt['observations'][:, :-1]
         batch_for_gpt['ends'] = torch.zeros(batch_for_gpt['mask_padding'].shape, dtype=torch.long,
                                             device=self._cfg.device)

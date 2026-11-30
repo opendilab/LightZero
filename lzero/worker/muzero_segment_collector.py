@@ -276,6 +276,11 @@ class MuZeroSegmentCollector(ISerialCollector):
         last_game_segments[i].valid_transition_count = min(
             len(last_game_segments[i].action_segment), self.policy_config.game_segment_length
         )
+        if len(game_segments[i].action_segment) > 0:
+            last_game_segments[i].replay_tail_terminal = (
+                getattr(game_segments[i], 'replay_tail_terminal', False)
+                and len(pad_action_lst) == len(game_segments[i].action_segment)
+            )
 
         # Pad and finalize the last game segment.
         if self.policy_config.gumbel_algo:
@@ -296,9 +301,9 @@ class MuZeroSegmentCollector(ISerialCollector):
 
         last_game_segments[i].game_segment_to_array()
 
-        # ``last_game_segments[i]`` always precedes ``game_segments[i]`` and is
-        # therefore non-terminal, even when the current segment ended the episode.
-        self.game_segment_pool.append((last_game_segments[i], last_game_priorities[i], False))
+        # A terminal action can exactly fill a segment, leaving an empty successor.
+        ends_episode = bool(done[i]) and len(game_segments[i].action_segment) == 0
+        self.game_segment_pool.append((last_game_segments[i], last_game_priorities[i], ends_episode))
 
         # Reset placeholders for the next collection cycle.
         last_game_segments[i] = None
@@ -346,6 +351,7 @@ class MuZeroSegmentCollector(ISerialCollector):
     ) -> GameSegment:
         """Carry exact short history across storage segments for contextual UniZero targets."""
         segment.collection_train_iter = int(train_iter)
+        segment.replay_tail_terminal = False
         if previous_segment is None:
             return segment
         if not (
@@ -608,6 +614,10 @@ class MuZeroSegmentCollector(ISerialCollector):
                         self.chance_dict[env_id] = to_ndarray(obs['chance'])
 
                     self.dones[env_id] = False if self.policy_config.ignore_done else done
+                    if done:
+                        game_segments[env_id].replay_tail_terminal = bool(
+                            self.dones[env_id] and not info.get('TimeLimit.truncated', False)
+                        )
 
                     if not collect_with_pure_policy:
                         visit_entropies_lst[env_id] += visit_entropy_dict_with_env_id[env_id]

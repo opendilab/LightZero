@@ -1538,6 +1538,11 @@ class WorldModel(
             batch_current_obs = obs_act_dict['current_obs'] # obs_act_dict['current_obs'] is at timestep t+1
             ready_env_id = obs_act_dict.get('ready_env_id', None)
 
+        # A root is looked up by its encoded bytes. The per-env previous-image
+        # buffer is NCHW; normalize incoming Atari views to the same cuDNN path.
+        if batch_current_obs is not None and batch_current_obs.ndim == 4:
+            batch_obs = batch_obs.contiguous()
+            batch_current_obs = batch_current_obs.contiguous()
         # Encode observations to latent embeddings.
         obs_embeddings = self.tokenizer.encode_to_obs_embeddings(batch_obs)
 
@@ -2729,7 +2734,12 @@ class WorldModel(
 
         # Forward pass to obtain predictions for observations, rewards, and policies
         outputs = self.forward({'obs_embeddings_and_act_tokens': (obs_embeddings, act_tokens)}, start_pos=start_pos)
-        if 'decision_prefix' in batch:
+        if 'transition_mask' in batch:
+            (outputs.logits_policy, outputs.logits_value,
+             outputs.logits_rewards, outputs.logits_observations) = self.learner_decision_logits(
+                obs_embeddings, batch['actions'], batch['decision_prefix'], include_transitions=True
+            )
+        elif 'decision_prefix' in batch:
             outputs.logits_policy, outputs.logits_value = self.learner_decision_logits(
                 obs_embeddings, batch['actions'], batch['decision_prefix']
             )
@@ -2898,13 +2908,21 @@ class WorldModel(
             }
 
         # Compute labels for observations, rewards, and ends
-        labels_observations, labels_rewards, _ = self.compute_labels_world_model(target_obs_embeddings,
-                                                                                           batch['rewards'],
-                                                                                           batch['ends'],
-                                                                                           batch['mask_padding'])
-
-        # Reshape the logits and labels for observations
-        logits_observations = rearrange(outputs.logits_observations[:, :-1], 'b t o -> (b t) o')
+        reward_mask = batch.get('transition_mask', batch['mask_padding'])
+        labels_observations, labels_rewards, _ = self.compute_labels_world_model(
+            target_obs_embeddings, batch['rewards'], batch['ends'], reward_mask
+        )
+        obs_mask = batch['mask_padding'][:, 1:]
+        obs_logits = outputs.logits_observations[:, :-1]
+        if 'transition_mask' in batch:
+            # Replay contains T actions and T+1 observations. The last image
+            # can supervise the action that led into a terminal state.
+            with torch.no_grad():
+                last_target = target_tokenizer.encode_to_obs_embeddings(batch['final_observation'])
+            labels_observations = torch.cat((labels_observations, last_target), dim=1)
+            obs_mask = reward_mask
+            obs_logits = outputs.logits_observations
+        logits_observations = rearrange(obs_logits, 'b t o -> (b t) o')
         labels_observations = labels_observations.reshape(-1, self.projection_input_dim)
 
         # Compute prediction loss for observations. Options: MSE and Group KL
@@ -2934,7 +2952,7 @@ class WorldModel(
             loss_obs = cosine_sim_loss
 
         # Apply mask to loss_obs
-        mask_padding_expanded = batch['mask_padding'][:, 1:].contiguous().view(-1)
+        mask_padding_expanded = obs_mask.reshape(-1)
         loss_obs = (loss_obs * mask_padding_expanded)
 
         # ==================== [NEW] Fix3: Load re-smooth options from config ====================
@@ -2988,7 +3006,10 @@ class WorldModel(
         full_mask_count = batch['mask_padding'].sum()
         if full_mask_count == 0:
             raise ValueError("mask_padding is all zeros; cannot compute UniZero loss")
-        obs_mask_count = batch['mask_padding'][:, 1:].sum().clamp_min(1)
+        obs_mask_count = obs_mask.sum().clamp_min(1)
+        reward_mask_count = reward_mask.sum().clamp_min(1)
+        obs_steps = obs_mask.shape[1]
+        obs_discounts = discounts[-obs_steps:]
 
         def _safe_masked_mean(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
             selected_values = values[mask]
@@ -3007,9 +3028,11 @@ class WorldModel(
                 [loss_obs, loss_rewards, loss_value, loss_policy, orig_policy_loss, policy_entropy]
         ):
             if loss_name == 'loss_obs':
-                seq_len = batch['actions'].shape[1] - 1
-                # Get the corresponding mask_padding
-                mask_padding = batch['mask_padding'][:, 1:]
+                seq_len = obs_steps
+                mask_padding = obs_mask
+            elif loss_name == 'loss_rewards':
+                seq_len = reward_mask.shape[1]
+                mask_padding = reward_mask
             else:
                 seq_len = batch['actions'].shape[1]
                 # Get the corresponding mask_padding
@@ -3035,8 +3058,8 @@ class WorldModel(
         discounted_latent_recon_loss = latent_recon_loss
         discounted_perceptual_loss = perceptual_loss
         # Calculate overall discounted loss
-        discounted_loss_obs = (loss_obs.view(-1, batch['actions'].shape[1] - 1) * discounts[1:]).sum()/ obs_mask_count
-        discounted_loss_rewards = (loss_rewards.view(-1, batch['actions'].shape[1]) * discounts).sum()/ full_mask_count
+        discounted_loss_obs = (loss_obs.view(-1, obs_steps) * obs_discounts).sum() / obs_mask_count
+        discounted_loss_rewards = (loss_rewards.view_as(reward_mask) * discounts).sum() / reward_mask_count
         discounted_loss_value = (loss_value.view(-1, batch['actions'].shape[1]) * discounts).sum()/ full_mask_count
         discounted_loss_policy = (loss_policy.view(-1, batch['actions'].shape[1]) * discounts).sum()/ full_mask_count
         discounted_orig_policy_loss = (orig_policy_loss.view(-1, batch['actions'].shape[1]) * discounts).sum()/ full_mask_count
@@ -3052,10 +3075,10 @@ class WorldModel(
             num_steps = batch['actions'].shape[1]
             mask_float = batch['mask_padding'].float()
             per_sample_valid_count = mask_float.sum(dim=1).clamp_min(1)
-            per_sample_obs_valid_count = mask_float[:, 1:].sum(dim=1).clamp_min(1)
+            per_sample_obs_valid_count = obs_mask.sum(dim=1).clamp_min(1)
             per_sample_kwargs = dict(
-                per_sample_loss_obs=(loss_obs.view(-1, num_steps - 1) * discounts[1:]).sum(dim=1) / per_sample_obs_valid_count,
-                per_sample_loss_rewards=(loss_rewards.view(-1, num_steps) * discounts).sum(dim=1) / per_sample_valid_count,
+                per_sample_loss_obs=(loss_obs.view(-1, obs_steps) * obs_discounts).sum(dim=1) / per_sample_obs_valid_count,
+                per_sample_loss_rewards=(loss_rewards.view(-1, num_steps) * discounts).sum(dim=1) / reward_mask.sum(dim=1).clamp_min(1),
                 per_sample_loss_value=(loss_value.view(-1, num_steps) * discounts).sum(dim=1) / per_sample_valid_count,
                 per_sample_loss_policy=(loss_policy.view(-1, num_steps) * discounts).sum(dim=1) / per_sample_valid_count,
                 per_sample_loss_orig_policy=(orig_policy_loss.view(-1, num_steps) * discounts).sum(dim=1) / per_sample_valid_count,
@@ -3323,7 +3346,8 @@ class WorldModel(
         labels = labels.reshape(-1, labels.shape[-1])  # Assume labels initially have shape [batch, time, dim]
 
         # Reshape your mask. True indicates valid data.
-        mask_padding = rearrange(batch['mask_padding'], 'b t -> (b t)')
+        mask = batch.get('transition_mask', batch['mask_padding']) if element == 'rewards' else batch['mask_padding']
+        mask_padding = rearrange(mask, 'b t -> (b t)')
 
         # Compute cross-entropy loss
         loss = -(torch.log_softmax(logits, dim=1) * labels).sum(1)

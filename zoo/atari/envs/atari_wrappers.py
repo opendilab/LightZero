@@ -154,7 +154,7 @@ class TimeLimit(gym.Wrapper):
     def step(self, ac):
         observation, reward, done, info = self.env.step(ac)
         self._elapsed_steps += 1
-        if self._elapsed_steps is not None and self._elapsed_steps >= self._max_episode_steps:
+        if not done and self._max_episode_steps is not None and self._elapsed_steps >= self._max_episode_steps:
             done = True
             info['TimeLimit.truncated'] = True
         return observation, reward, done, info
@@ -385,6 +385,8 @@ class GymnasiumToGymWrapper(gym.Wrapper):
     def step(self, action):
         # Call gymnasium's step, which returns (obs, rew, terminated, truncated, info)
         obs, rew, terminated, truncated, info = self.env.step(action)
+        if truncated and not terminated:
+            info = dict(info, **{'TimeLimit.truncated': True})
         # Merge terminated and truncated into done
         done = terminated or truncated
         # Return 4 values to match legacy gym API
