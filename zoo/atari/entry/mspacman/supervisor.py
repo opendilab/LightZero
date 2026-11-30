@@ -16,7 +16,30 @@ def write_json(path, value):
     temporary.replace(path)
 
 
-def choose_gpu(lock_dir, excluded=(), minimum_free_mib=24576, preferred_uuid=None):
+def occupied_gpus(lock_dir):
+    # Operators may identify a known background process by PID and kernel start time.
+    exempt = lock_dir / 'shareable_process.json'
+    allowed_pid = None
+    if exempt.exists():
+        identity = json.loads(exempt.read_text())
+        stat = Path('/proc') / str(identity['pid']) / 'stat'
+        try:
+            if (Path('/proc/sys/kernel/random/boot_id').read_text().strip() == identity['boot_id'] and
+                    stat.read_text().rsplit(')', 1)[1].split()[19] == str(identity['start_ticks'])):
+                allowed_pid = str(identity['pid'])
+        except FileNotFoundError:
+            pass
+    processes = subprocess.check_output(['nvidia-smi', '--query-compute-apps=gpu_uuid,pid',
+                                          '--format=csv,noheader,nounits'], text=True)
+    occupied = set()
+    for line in processes.splitlines():
+        uuid, pid = (item.strip() for item in line.split(','))
+        if pid != allowed_pid:
+            occupied.add(uuid)
+    return occupied
+
+
+def choose_gpu(lock_dir, excluded=(), minimum_free_mib=24576, preferred_uuid=None, idle_only=False):
     readings = {}
     for _ in range(5):
         output = subprocess.check_output(['nvidia-smi', '--query-gpu=index,uuid,utilization.gpu,memory.free',
@@ -35,7 +58,10 @@ def choose_gpu(lock_dir, excluded=(), minimum_free_mib=24576, preferred_uuid=Non
     choices.sort(key=lambda g: (preferred_uuid is not None and g['uuid'] != preferred_uuid,
                                 g['mean_util'], -g['min_free_mib']))
     lock_dir.mkdir(exist_ok=True)
+    busy = occupied_gpus(lock_dir) if idle_only else set()
     for gpu in choices:
+        if gpu['uuid'] in busy:
+            continue
         stream = (lock_dir / (gpu['uuid'] + '.lock')).open('a+')
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -51,7 +77,7 @@ def retryable(code, failure):
 
 
 def final_evaluation(job, spec):
-    if job.parent.name != 'runs' or (job / 'heldout/result.json').exists():
+    if not spec.get('heldout', True) or job.parent.name != 'runs' or (job / 'heldout/result.json').exists():
         return
     gpu, lease = choose_gpu(Path(spec['gpu_lock_dir']), minimum_free_mib=spec['minimum_free_mib'])
     while gpu is None:
@@ -113,12 +139,15 @@ def main():
     while not stopping:
         gpu, gpu_lock = choose_gpu(Path(spec['gpu_lock_dir']), spec.get('excluded_gpus', []),
                                    spec.get('minimum_free_mib', 24576),
-                                   spec.get('first_gpu_uuid') if next_attempt == 0 else None)
+                                   spec.get('first_gpu_uuid') if next_attempt == 0 else None,
+                                   idle_only=spec.get('idle_gpu_only', False))
         if gpu is None:
             write_json(job / 'controller.json', dict(state='waiting_for_gpu', supervisor_pid=os.getpid(), updated_at=time.time()))
             time.sleep(30)
             continue
-        checkpoint = latest_checkpoint(job / 'checkpoints', spec.get('initial_checkpoint'))
+        algorithm = json.loads((job / 'recipe.json').read_text())['create']['policy']['type']
+        optimizer_key = 'optimizer' if algorithm == 'muzero' else 'optimizer_world_model'
+        checkpoint = latest_checkpoint(job / 'checkpoints', spec.get('initial_checkpoint'), optimizer_key)
         if next_attempt > 0 and checkpoint is None:
             # Reinitialization is allowed only when no learner ever got past
             # construction (which always writes a step-zero checkpoint).

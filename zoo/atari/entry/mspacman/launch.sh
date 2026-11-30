@@ -17,10 +17,13 @@ mkdir -p "$root"
 exec 8>"$root/.launch.lock"
 flock -x 8
 cd "$source_dir"
-"$py" -m zoo.atari.entry.mspacman.sweep prepare --root "$root" --seed "$seed"
+shift 2
+arms=("$@")
+if (( ${#arms[@]} == 0 )); then arms=(control history td30 history_td30); fi
+"$py" -m zoo.atari.entry.mspacman.sweep prepare --root "$root" --seed "$seed" --arms "${arms[@]}"
 services=()
 mkdir -p "$root/services"
-for arm in control history td30 history_td30; do
+for arm in "${arms[@]}"; do
     job="$root/runs/$arm"
     name="lightzero-ms1130-$host-$arm"
     conf="$root/services/$name.conf"

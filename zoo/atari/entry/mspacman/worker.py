@@ -24,11 +24,16 @@ def main():
     from zoo.atari.entry.mspacman.segment_experiment import atomic_json
     from resilient_core import atomic_torch_save, GPUResourcePressure
     from resilient_experiment import ResilientExperiment
-    from lzero.entry.train_unizero_segment import train_unizero_segment
     import ding.worker.learner.learner_hook as hook
     hook.save_file = lambda path, data, *a, **kw: atomic_torch_save(path, data)
     requested = json.loads((args.job / 'recipe.json').read_text())
     cfg, create = EasyDict(requested['main']), EasyDict(requested['create'])
+    if create.policy.type == 'muzero':
+        from lzero.entry.train_muzero_segment import train_muzero_segment as train
+        optimizer_key = 'optimizer'
+    else:
+        from lzero.entry.train_unizero_segment import train_unizero_segment as train
+        optimizer_key = 'optimizer_world_model'
     cfg.exp_name = os.path.relpath(args.attempt.resolve(), Path.cwd())
     cfg.policy.resume_buffer_min_transitions = spec.get('warmup_transitions', 10000)
     cfg.policy.periodic_ckpt_keep_last = 2
@@ -44,15 +49,14 @@ def main():
     if args.resume:
         checkpoint = torch.load(args.resume, map_location='cpu', weights_only=False)
         manifest['resume_counters'] = {k: checkpoint[k] for k in ('last_step', 'last_iter')}
-        manifest['optimizer_states'] = len(checkpoint['optimizer_world_model']['state'])
+        manifest['optimizer_states'] = len(checkpoint[optimizer_key]['state'])
         del checkpoint
     atomic_json(args.attempt / 'manifest.json', manifest)
     experiment = ResilientExperiment(args.attempt, args.job, spec.get('eval_interval', 100000), spec['budget'],
                     save_updates=spec.get('save_updates', 1000), memory_headroom_gib=spec.get('headroom_gib', 12),
                     pressure_timeout=spec.get('pressure_timeout', 600), inject_oom_after=spec.get('inject_oom_after'))
     try:
-        train_unizero_segment([cfg, create], seed=spec['seed'], model_path=args.resume,
-                             max_env_step=spec['budget'], experiment=experiment)
+        train([cfg, create], seed=spec['seed'], model_path=args.resume, max_env_step=spec['budget'], experiment=experiment)
     except (torch.cuda.OutOfMemoryError, GPUResourcePressure) as error:
         # Do not serialize possibly partially updated model/optimizer after an OOM.
         # The supervisor selects a checkpoint made at a completed-update boundary.

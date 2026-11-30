@@ -47,11 +47,11 @@ def checkpoint_payload(policy_state, train_iter, envstep):
                                 replay_and_ale_restored=False))
 
 
-def latest_checkpoint(directory, fallback):
+def latest_checkpoint(directory, fallback, optimizer_key='optimizer_world_model'):
     for path in sorted(Path(directory).glob('safe_*.pth.tar'), reverse=True):
         try:
             state = torch.load(path, map_location='cpu', weights_only=False)
-            required = {'model', 'target_model', 'optimizer_world_model', 'last_iter', 'last_step'}
+            required = {'model', 'target_model', optimizer_key, 'last_iter', 'last_step'}
             if required <= state.keys():
                 return str(path)
         except Exception as error:

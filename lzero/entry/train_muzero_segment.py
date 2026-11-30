@@ -83,6 +83,7 @@ def train_muzero_segment(
         model_path: Optional[str] = None,
         max_train_iter: Optional[int] = int(1e10),
         max_env_step: Optional[int] = int(1e10),
+        experiment=None,
 ) -> 'Policy':  # noqa
     """
     Overview:
@@ -97,6 +98,7 @@ def train_muzero_segment(
             In LightZero, the path is usually something like ``exp_name/ckpt/ckpt_best.pth.tar``.
         - max_train_iter (:obj:`Optional[int]`): Maximum policy update iterations in training.
         - max_env_step (:obj:`Optional[int]`): Maximum collected environment interaction steps.
+        - experiment: Optional env-step evaluation and checkpoint callbacks.
     Returns:
         - policy (:obj:`Policy`): Converged policy.
     """
@@ -253,7 +255,12 @@ def train_muzero_segment(
             collect_kwargs['epsilon'] = 0.0
 
         # Evaluate policy performance.
-        if evaluator.should_eval(learner.train_iter):
+        if experiment is not None:
+            if cfg.policy.eval_offline:
+                raise ValueError('Env-step experiments require online evaluation')
+            if experiment.before_collect(learner, collector, evaluator, replay_buffer):
+                break
+        elif evaluator.should_eval(learner.train_iter):
             if cfg.policy.eval_offline:
                 eval_train_iter_list.append(learner.train_iter)
                 eval_train_envstep_list.append(collector.envstep)
@@ -313,6 +320,8 @@ def train_muzero_segment(
 
             # The core train steps for MCTS+RL algorithms.
             log_vars = learner.train(train_data, collector.envstep)
+            if experiment is not None:
+                experiment.record_update(log_vars)
 
             if cfg.policy.use_priority:
                 replay_buffer.update_priority(train_data, log_vars[0]['value_priority_orig'])
@@ -338,5 +347,7 @@ def train_muzero_segment(
             break
 
     # Learner's after_run hook.
+    if experiment is not None:
+        experiment.finish(learner, collector, evaluator, replay_buffer)
     learner.call_hook('after_run')
     return policy
