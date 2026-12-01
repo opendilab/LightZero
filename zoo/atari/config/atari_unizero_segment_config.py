@@ -19,6 +19,7 @@ def build_config(
         use_augmentation=False,
         grad_clip_mode_override=None,
         run_name=None,
+        mcts_sibling_batch_size=1,
 ):
     action_space_size = atari_env_action_space_map[env_id]
     is_pong = env_id in ('ALE/Pong-v5', 'PongNoFrameskip-v4')
@@ -135,6 +136,7 @@ def build_config(
                 empty_cuda_cache_on_cache_reset=True,
                 num_simulations=num_simulations,
                 collect_num_simulations=collect_num_simulations,
+                mcts_sibling_batch_size=mcts_sibling_batch_size,
                 eval_num_simulations=num_simulations,
                 eval_mcts_deterministic=True,
                 td_steps=5,
@@ -241,6 +243,8 @@ def build_config(
             f'_{priority_tag}_{augmentation_tag}'
             f'_seed{seed}_{max_env_step / 1e6:g}m'
         )
+        if mcts_sibling_batch_size > 1:
+            run_name += f'_siblings{mcts_sibling_batch_size}'
     else:
         run_name = _safe_run_name(run_name)
     main_config.exp_name = (
@@ -256,6 +260,7 @@ def main(
         use_augmentation=False,
         grad_clip_mode_override=None,
         run_name=None,
+        mcts_sibling_batch_size=1,
 ):
     main_config, create_config, max_env_step = build_config(
         env_id,
@@ -264,6 +269,7 @@ def main(
         use_augmentation=use_augmentation,
         grad_clip_mode_override=grad_clip_mode_override,
         run_name=run_name,
+        mcts_sibling_batch_size=mcts_sibling_batch_size,
     )
 
     from lzero.entry import train_unizero_segment
@@ -281,6 +287,8 @@ def cli():
     parser = argparse.ArgumentParser(description='Train the stable UniZero Atari baseline or fixed-augmentation recipe.')
     parser.add_argument('--env', type=str, default='ALE/MsPacman-v5', help='Atari environment id.')
     parser.add_argument('--seed', type=int, default=0, help='Random seed.')
+    parser.add_argument('--mcts-sibling-batch-size', type=int, default=1,
+                        help='Maximum legal sibling predictions per parent. One keeps the legacy search.')
     augmentation_group = parser.add_mutually_exclusive_group()
     augmentation_group.add_argument(
         '--use-augmentation', dest='use_augmentation', action='store_true',
@@ -313,6 +321,7 @@ def cli():
         use_augmentation=args.use_augmentation,
         grad_clip_mode_override=args.grad_clip_mode,
         run_name=args.run_name,
+        mcts_sibling_batch_size=args.mcts_sibling_batch_size,
     )
 
 

@@ -61,8 +61,10 @@ cdef extern from "lib/cnode.h" namespace "tree":
         vector[float] get_values()
 
     cdef cppclass CSearchResults:
+        int root_offset
         CSearchResults() except +
         CSearchResults(int num) except +
+        vector[vector[int]] sibling_actions(int width) except +
         int num
         vector[int] latent_state_index_in_search_path, latent_state_index_in_batch, last_actions, search_lens
         vector[int] virtual_to_play_batchs

@@ -17,8 +17,14 @@ cdef class MinMaxStatsList:
 cdef class ResultsWrapper:
     cdef CSearchResults cresults
 
-    def __cinit__(self, int num):
+    def __cinit__(self, int num, int root_offset=0):
         self.cresults = CSearchResults(num)
+        self.cresults.root_offset = root_offset
+
+    def sibling_actions(self, int width):
+        if width < 1:
+            raise ValueError("Sibling batch width must be positive")
+        return self.cresults.sibling_actions(width)
 
     def get_search_len(self):
         return self.cresults.search_lens
@@ -94,6 +100,8 @@ def batch_backpropagate_with_reuse(int current_latent_state_index, float discoun
 
 def batch_traverse(Roots roots, int pb_c_base, float pb_c_init, float discount_factor, MinMaxStatsList min_max_stats_lst,
                    ResultsWrapper results, list virtual_to_play_batch, bint deterministic=False):
+    if results.cresults.root_offset < 0 or results.cresults.root_offset + results.cresults.num > roots.num:
+        raise ValueError("Search result slice exceeds the prepared roots")
     cbatch_traverse(roots.roots, pb_c_base, pb_c_init, discount_factor, min_max_stats_lst.cmin_max_stats_lst, results.cresults,
                     virtual_to_play_batch, deterministic)
 

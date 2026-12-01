@@ -67,6 +67,7 @@ namespace tree {
     class CSearchResults{
         public:
             int num;
+            int root_offset = 0;
             std::vector<int> latent_state_index_in_search_path, latent_state_index_in_batch, last_actions, search_lens;
             std::vector<int> virtual_to_play_batchs;
             std::vector<CNode*> nodes;
@@ -75,6 +76,7 @@ namespace tree {
             CSearchResults();
             CSearchResults(int num);
             ~CSearchResults();
+            std::vector<std::vector<int>> sibling_actions(int width) const;
 
     };
 

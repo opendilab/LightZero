@@ -40,6 +40,27 @@ namespace tree
 
     CSearchResults::~CSearchResults() {}
 
+    std::vector<std::vector<int>> CSearchResults::sibling_actions(int width) const
+    {
+        std::vector<std::vector<int>> batches;
+        for (int i = 0; i < num; ++i) {
+            const auto &path = search_paths[i];
+            const auto &parent = *path.at(path.size() - 2);
+            std::vector<int> actions;
+            for (int action : parent.legal_actions) {
+                if (action != last_actions[i] && parent.children.at(action).visit_count == 0)
+                    actions.push_back(action);
+            }
+            std::stable_sort(actions.begin(), actions.end(), [&](int a, int b) {
+                return parent.children.at(a).prior > parent.children.at(b).prior;
+            });
+            actions.resize(std::min(actions.size(), static_cast<size_t>(width - 1)));
+            actions.insert(actions.begin(), last_actions[i]);
+            batches.push_back(actions);
+        }
+        return batches;
+    }
+
     //*********************************************************
 
     CNode::CNode()
@@ -494,8 +515,9 @@ namespace tree
         */
         for (int i = 0; i < results.num; ++i)
         {
-            results.nodes[i]->expand(to_play_batch[i], current_latent_state_index, i, rewards[i], policies[i]);
-            cbackpropagate(results.search_paths[i], min_max_stats_lst->stats_lst[i], to_play_batch[i], values[i], discount_factor);
+            const int root = results.root_offset + i;
+            results.nodes[i]->expand(to_play_batch[i], current_latent_state_index, root, rewards[i], policies[i]);
+            cbackpropagate(results.search_paths[i], min_max_stats_lst->stats_lst[root], to_play_batch[i], values[i], discount_factor);
         }
     }
 
@@ -783,7 +805,8 @@ namespace tree
         for (int i = 0; i < results.num; ++i)
         {
             float parent_q = 0.0;
-            CNode *node = &(roots->roots[i]);
+            const int root = results.root_offset + i;
+            CNode *node = &(roots->roots[root]);
             int is_root = 1;
             int search_len = 0;
             results.search_paths[i].push_back(node);
@@ -794,7 +817,7 @@ namespace tree
                 is_root = 0;
                 parent_q = mean_q;
 
-                int action = cselect_child(node, min_max_stats_lst->stats_lst[i], pb_c_base, pb_c_init, discount_factor, mean_q, players, deterministic);
+                int action = cselect_child(node, min_max_stats_lst->stats_lst[root], pb_c_base, pb_c_init, discount_factor, mean_q, players, deterministic);
                 if (players > 1)
                 {
                     assert(virtual_to_play_batch[i] == 1 || virtual_to_play_batch[i] == 2);

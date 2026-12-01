@@ -15,6 +15,8 @@ if TYPE_CHECKING:
     from lzero.mcts.ctree.ctree_muzero import mz_tree as mz_ctree
     from lzero.mcts.ctree.ctree_gumbel_muzero import gmz_tree as gmz_ctree
 
+from lzero.mcts.tree_search.unizero_siblings import SiblingInference
+
 from line_profiler import line_profiler
 
 class UniZeroMCTSCtree(object):
@@ -40,6 +42,7 @@ class UniZeroMCTSCtree(object):
         env_type='not_board_games',
         # Keep collection tie-breaking stochastic; policy eval overrides this to True.
         deterministic=False,
+        mcts_sibling_batch_size=1,
     )
 
     @classmethod
@@ -58,6 +61,9 @@ class UniZeroMCTSCtree(object):
         default_config = self.default_config()
         default_config.update(cfg)
         self._cfg = default_config
+        width = self._cfg.mcts_sibling_batch_size
+        if isinstance(width, bool) or not isinstance(width, int) or width < 1:
+            raise ValueError('mcts_sibling_batch_size must be a positive integer')
         self.value_support = DiscreteSupport(*self._cfg.model.value_support_range, self._cfg.device)
         self.reward_support = DiscreteSupport(*self._cfg.model.reward_support_range, self._cfg.device)
         self.value_inverse_scalar_transform_handle = InverseScalarTransform(self.value_support, self._cfg.model.categorical_distribution)
@@ -100,6 +106,19 @@ class UniZeroMCTSCtree(object):
             node_cache = bool(getattr(getattr(model, 'world_model', None), 'mcts_cache_by_node', False))
             if node_cache:
                 model.world_model.begin_mcts_search()
+
+            if self._cfg.mcts_sibling_batch_size > 1:
+                if task_id is not None:
+                    raise ValueError('MCTS sibling inference requires single-task UniZero')
+                siblings = SiblingInference(model.world_model, latent_state_roots,
+                                            self.reward_inverse_scalar_transform_handle,
+                                            self.value_inverse_scalar_transform_handle)
+                children, self.last_search_depth_mean = siblings.search(roots, self._cfg, to_play_batch)
+                self.last_sibling_search_stats = dict(
+                    visits=roots.num * self._cfg.num_simulations, prefetch_hits=siblings.prefetch_hits,
+                    inference_batches=siblings.batches, edges_evaluated=siblings.edges_evaluated,
+                )
+                return children
 
             # Store the latent state of each possible action at the MCTS root for each environment.
             first_action_latent_map = {env_id: {} for env_id in range(batch_size)} # {env_id: {action: latent_state}} 
