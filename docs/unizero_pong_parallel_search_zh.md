@@ -28,7 +28,14 @@ python -m zoo.atari.config.atari_unizero_config --env ALE/Pong-v5 --seed 0 --mct
 | 25 | 24.25 s | 8.13 s | 2.98× |
 | 50 | 47.30 s | 14.44 s | 3.28× |
 
-以上两档均以确定性评估轨迹计时。采集阶段还包含根噪声、环境交互与回放写入，训练阶段另有 learner 耗时。
+在 50 次预算下，同一历史窗口推理只预测实际选中的动作时，64 批耗时 24.27 s；打开兄弟预取后为 14.44 s。以上两档均以确定性评估轨迹计时。采集阶段还包含根噪声、环境交互与回放写入，训练阶段另有 learner 耗时。
+
+若要复现按决策步对齐的学习曲线，分别启动带断点恢复的 `pong_history` 与 `pong_history_siblings`，两者都每 20k 决策评估六个完整游戏，以均分 19 或 400k 决策为停止条件。
+
+```bash
+bash zoo/atari/entry/mspacman/launch.sh data_runs/pong pong_history 0
+bash zoo/atari/entry/mspacman/launch.sh data_runs/pong pong_history_siblings 0
+```
 
 ## 复现比较
 

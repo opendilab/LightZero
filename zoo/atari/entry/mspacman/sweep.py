@@ -9,7 +9,8 @@ from zoo.atari.config.atari_muzero_segment_config import build_config as muzero_
 from zoo.atari.config.atari_unizero_segment_config import build_config
 
 ARMS = {'control': (False, 5), 'history': (True, 5), 'td30': (False, 30), 'history_td30': (True, 30)}
-ADDITIONAL_ARMS = ('muzero_mspacman', 'pong_control', 'pong_history')
+PONG_ARMS = ('pong_control', 'pong_history', 'pong_history_siblings')
+ADDITIONAL_ARMS = ('muzero_mspacman', *PONG_ARMS)
 LONG_RUN_ARMS = ('mspacman_history_local', 'qbert_history', 'history_td5_fast')
 
 
@@ -33,7 +34,7 @@ def prepare(root, seed, arms, smoke=False):
     source = Path(__file__).resolve().parents[4]
     revision = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
     for arm in arms:
-        pong = arm in ('pong_control', 'pong_history')
+        pong = arm in PONG_ARMS
         job = root / ('validation' if smoke else 'runs') / arm
         job.mkdir(parents=True, exist_ok=True)
         if arm == 'muzero_mspacman':
@@ -48,7 +49,9 @@ def prepare(root, seed, arms, smoke=False):
             elif arm == 'history_td5_fast':
                 cfg.policy.model.world_model_cfg.checkpoint_learner_context_heads = False
         elif pong:
-            cfg, create = unizero_recipe('ALE/Pong-v5', seed, arm == 'pong_history', 5)
+            cfg, create = unizero_recipe('ALE/Pong-v5', seed, arm != 'pong_control', 5)
+            if arm == 'pong_history_siblings':
+                cfg.policy.mcts_sibling_batch_size = 3
         else:
             cfg, create = unizero_recipe('ALE/MsPacman-v5', seed, *ARMS[arm])
         budget = 400_000 if pong else 10_000_000
