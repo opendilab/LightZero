@@ -60,6 +60,7 @@ def benchmark(config, checkpoint, width, seed, max_batches=None, simulations=Non
     obs = {}
     scores = [0.] * len(envs)
     steps = [0] * len(envs)
+    truncated = [None] * len(envs)
     action_hashes = [hashlib.sha256() for _ in envs]
     try:
         for i, env in enumerate(envs):
@@ -79,6 +80,7 @@ def benchmark(config, checkpoint, width, seed, max_batches=None, simulations=Non
                 scores[i] += float(transition.info['raw_reward'])
                 policy.eval_mode.reset(env_id=i, current_steps=steps[i], reset_init_data=False)
                 if transition.done:
+                    truncated[i] = bool(transition.info.get('TimeLimit.truncated', False))
                     del obs[i]
                     policy.eval_mode.reset([i])
                 else:
@@ -97,7 +99,7 @@ def benchmark(config, checkpoint, width, seed, max_batches=None, simulations=Non
                 warmup_batches=warmup,
                 batches=len(timed), decisions=decisions, tree_seconds=seconds, decisions_per_second=decisions / seconds,
                 batch_median_ms=float(np.median([t for _, t in timed])) * 1000, counters=dict(counters),
-                episodes=[dict(seed=seed + i, decisions=steps[i], complete=i not in obs,
+                episodes=[dict(seed=seed + i, decisions=steps[i], complete=i not in obs, time_limit_truncated=truncated[i],
                                return_raw=scores[i] if i not in obs else None, actions_sha256=digest.hexdigest())
                           for i, digest in enumerate(action_hashes)])
 

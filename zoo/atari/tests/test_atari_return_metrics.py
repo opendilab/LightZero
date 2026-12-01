@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from zoo.atari.envs import atari_lightzero_env as env_module
-from zoo.atari.envs.atari_wrappers import ClipRewardWrapper, RawRewardInfoWrapper
+from zoo.atari.envs.atari_wrappers import ClipRewardWrapper, RawRewardInfoWrapper, TimeLimit
 from lzero.worker.return_metrics import explicit_return_metrics
 
 
@@ -102,3 +102,20 @@ def test_factories_keep_collector_units_out_of_evaluation(monkeypatch, clip, sca
             assert steps[-1].info['raw_episode_return'] == 205.
         finally:
             env.close()
+
+
+@pytest.mark.parametrize(('limit', 'expected_length', 'truncated'), [(2, 2, True), (4, 4, False)])
+def test_evaluator_distinguishes_time_limit_from_game_over(monkeypatch, limit, expected_length, truncated):
+    monkeypatch.setattr(env_module, 'wrap_lightzero', lambda *a, **kw: TimeLimit(
+        RawRewardInfoWrapper(RewardSequence()), max_episode_steps=limit))
+    env = env_module.AtariEnvLightZero(dict(
+        env_id='test', observation_shape=(3, 2, 2), clip_rewards=False, episode_life=False))
+    try:
+        env.reset()
+        for _ in range(expected_length):
+            step = env.step(0)
+        assert step.done
+        assert step.info['episode_info']['episode_decisions'] == expected_length
+        assert step.info['episode_info']['time_limit_truncated'] is truncated
+    finally:
+        env.close()

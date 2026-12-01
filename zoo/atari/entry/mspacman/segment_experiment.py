@@ -95,9 +95,10 @@ class SegmentExperiment:
             envstep=int(collector.envstep), train_iter=int(learner.train_iter),
             returns=returns, mean=sum(returns) / len(returns), timestamp=time.time(),
         )
-        for key in ('first_life_raw', 'later_lives_raw'):
+        for key, convert in (('first_life_raw', float), ('later_lives_raw', float),
+                             ('episode_decisions', int), ('time_limit_truncated', bool)):
             if key in info:
-                self.latest_eval[key] = [float(x) for x in info[key]]
+                self.latest_eval[key] = [convert(x) for x in info[key]]
         with (self.run_dir / 'evaluations.jsonl').open('a') as stream:
             stream.write(json.dumps(self.latest_eval, allow_nan=False) + '\n')
         self.last_eval_envstep = int(collector.envstep)

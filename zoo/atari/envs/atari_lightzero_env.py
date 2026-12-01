@@ -244,6 +244,11 @@ class AtariEnvLightZero(BaseEnv):
         if done:
             logging.info(f'one episode done! total episode length is: {self._timestep}')
             info['eval_episode_return'] = self._eval_episode_return
+            if not self.episode_life:
+                info.setdefault('episode_info', {}).update(
+                    episode_decisions=self._timestep,
+                    time_limit_truncated=bool(info.get('TimeLimit.truncated', False)),
+                )
             if self._raw_episode_return is not None:
                 info['raw_episode_return'] = self._raw_episode_return
                 if not self.episode_life and lives is not None and self._previous_lives is not None:
