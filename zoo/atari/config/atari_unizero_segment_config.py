@@ -2,7 +2,7 @@
 
 Training uses episodic lives, unclipped rewards scaled by 0.1 and aligned
 observation-action histories for decisions, transitions and bootstrapping.
-Six complete games are evaluated in original score units.
+Six episodes are evaluated in original score units. Pong caps each at 12,000 decisions.
 """
 
 from easydict import EasyDict
