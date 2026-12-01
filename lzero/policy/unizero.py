@@ -590,6 +590,7 @@ class UniZeroPolicy(MuZeroPolicy):
                 # Search node identity includes its trajectory even when latents coincide.
                 mcts_cache_by_node=False,
                 replay_context_use_prediction_window=False,
+                checkpoint_learner_context_heads=True,
                 # (int) The number of environments.
                 env_num=8,
                 # (float) The weight of the latent reconstruction loss.

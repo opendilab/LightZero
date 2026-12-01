@@ -284,18 +284,24 @@ class ReanalysisContextMixin:
             starts = 2 * (history + step - int(n))
             for ids, left in zip(row.split(128), starts.split(128)):
                 context = tokens[ids[:, None], left[:, None] + offsets]
-                pi, val = checkpoint(self._learner_root_heads, context, use_reentrant=False)
+                pi, val = self._run_learner_heads(self._learner_root_heads, context)
                 policies.append(pi)
                 values.append(val)
                 if include_transitions:
                     outgoing = tokens[ids, left + width].unsqueeze(1)
-                    reward, state = checkpoint(self._learner_transition_heads, context, outgoing, use_reentrant=False)
+                    reward, state = self._run_learner_heads(self._learner_transition_heads, context, outgoing)
                     rewards.append(reward)
                     next_states.append(state)
             result_indices.append(row * horizon + step)
         order = torch.cat(result_indices).argsort()
         heads = [policies, values, rewards, next_states] if include_transitions else [policies, values]
         return tuple(torch.cat(parts)[order].reshape(batch, horizon, -1) for parts in heads)
+
+    def _run_learner_heads(self, forward, *inputs):
+        """Trade activation memory for one less transformer forward during backpropagation."""
+        if getattr(self.config, 'checkpoint_learner_context_heads', True):
+            return checkpoint(forward, *inputs, use_reentrant=False)
+        return forward(*inputs)
 
     def _learner_transition_heads(self, root_context, outgoing):
         # The online cache retains 17 of 19 tokens at a saturated 20-token root.

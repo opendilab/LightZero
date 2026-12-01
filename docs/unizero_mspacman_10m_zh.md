@@ -27,6 +27,12 @@ python -m zoo.atari.config.atari_unizero_segment_config --env ALE/MsPacman-v5 --
 
 这组结果支持采用 history TD5 作为当前起点。MsPacman 的 10M 后半程和跨训练种子的增益仍待验证。比较 (4M, 6M]、(6M, 8M]、(8M, 10M] 的窗口均分，有助于区分持续提升与单次高分。Qbert 沿用默认配方。MsPacman 的 `mspacman_history_local` 额外测试相邻档位平滑，在数值往返测试中，标量目标 40 由 33.40 修正到 40.00。训练得分的变化仍待验证。[标量投影测试](../lzero/policy/tests/test_scalar_target_smoothing.py)
 
+## 训练时间与显存
+
+在约 500k 环境步，history TD5 与 MuZero 基线分别用了 23.84 和 9.40 小时。采集分别占约 4.99 和 5.78 小时，评估占 0.73 和 0.21 小时。其余时间包含回放采样、学习、保存和初始化。两者分别做了 49,730 和 124,001 次更新。
+
+显存充足时可选择实验组 `history_td5_fast`。它设置 `model.world_model_cfg.checkpoint_learner_context_heads=False`，保留上下文 Transformer 的前向激活供反向传播使用。搜索次数、训练目标、回放、batch 和数值精度沿用 history TD5。batch 256 的配对试验中，学习器峰值张量显存约由 9 GiB 增至 19 GiB。较小显存的设备可以使用默认的激活重计算。这里的计时依据为单次学习更新，长训总耗时受采集、评估及设备负载影响。
+
 ## 复现实验与恢复
 
 标准入口使用当前解释器和已安装的 LightZero、Atari ROM、C++ MCTS 扩展。要运行带恢复点及独立评估的实验，在专用的干净检出目录运行以下命令。不同训练种子使用不同的结果目录；同一机器上的结果目录可放在同一父目录以共享 GPU 锁。启动器在前台运行，可由进程管理器托管。

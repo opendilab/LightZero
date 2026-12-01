@@ -127,3 +127,26 @@ def test_learner_decisions_use_each_real_online_prefix():
     (values.square().mean() + policies.square().mean() + children.square().mean() + rewards.square().mean()).backward()
     for grad in (frames.grad, roots.grad, wm.act_embedding_table.weight.grad):
         assert grad is not None and grad.isfinite().all() and grad.abs().sum() > 0
+
+
+def test_saving_context_activations_preserves_training_outputs_gradients_and_rng():
+    torch.manual_seed(21)
+    wm = prediction_model(20).train()
+    wm.rebuild_kv_window_from_tokens = True
+    starts = [0, 4, 9]
+    horizon = 5
+    actions = torch.randint(6, (len(starts), horizon))
+    frames = torch.rand(sum(starts), 3, 64, 64, requires_grad=True)
+    prefix = (frames, torch.randint(6, (sum(starts),)), starts)
+    roots = torch.randn(len(starts), horizon, wm.embed_dim, requires_grad=True)
+    gradients = (roots, frames, wm.act_embedding_table.weight)
+    results = []
+    for checkpointed in (True, False):
+        wm.config.checkpoint_learner_context_heads = checkpointed
+        torch.manual_seed(29)
+        outputs = wm.learner_decision_logits(roots, actions, prefix, include_transitions=True)
+        loss = sum(output.square().mean() for output in outputs)
+        grad = torch.autograd.grad(loss, gradients)
+        results.append((*outputs, *grad, torch.get_rng_state()))
+    for before, after in zip(*results):
+        torch.testing.assert_close(before, after, rtol=0, atol=0)
