@@ -88,6 +88,7 @@ def test_bootstrap_values_and_reanalysis_priors_match_online_rollovers(context_l
 def test_learner_decisions_use_each_real_online_prefix():
     torch.manual_seed(13)
     wm = prediction_model(20)
+    wm.mcts_cache_by_node = True
     wm.rebuild_kv_window_from_tokens = True
     for head in (wm.head_value, wm.head_policy):
         last = [m for m in head.modules() if isinstance(m, torch.nn.Linear)][-1]
@@ -98,7 +99,9 @@ def test_learner_decisions_use_each_real_online_prefix():
     roots = torch.randn(len(starts), horizon, wm.embed_dim, requires_grad=True)
     actions = torch.randint(6, (len(starts), horizon))
     previous = torch.randint(6, (sum(starts),))
-    policies, values = wm.learner_decision_logits(roots, actions, (frames, previous, starts))
+    policies, values, rewards, children = wm.learner_decision_logits(
+        roots, actions, (frames, previous, starts), include_transitions=True
+    )
     with torch.no_grad():
         cursor = 0
         for row, start in enumerate(starts):
@@ -114,7 +117,13 @@ def test_learner_decisions_use_each_real_online_prefix():
                 if t >= start:
                     torch.testing.assert_close(policies[row, t-start], online.logits_policy[0, -1], atol=2e-5, rtol=2e-5)
                     torch.testing.assert_close(values[row, t-start], online.logits_value[0, -1], atol=2e-5, rtol=2e-5)
+                    _, state_next, rews, _, _ = wm.forward_recurrent_inference(
+                        [(state.reshape(1, 1, -1).numpy(), actions[row, t-start:t-start+1])],
+                        simulation_index=0, search_depth=[1], start_pos=[t], parent_node_ids=[(0, 0)],
+                    )
+                    torch.testing.assert_close(rewards[row, t-start], rews[0, -1], atol=2e-5, rtol=2e-5)
+                    torch.testing.assert_close(children[row, t-start], state_next[0, -1], atol=2e-5, rtol=2e-5)
             cursor += start
-    (values.square().mean() + policies.square().mean()).backward()
+    (values.square().mean() + policies.square().mean() + children.square().mean() + rewards.square().mean()).backward()
     for grad in (frames.grad, roots.grad, wm.act_embedding_table.weight.grad):
         assert grad is not None and grad.isfinite().all() and grad.abs().sum() > 0

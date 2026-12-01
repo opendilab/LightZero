@@ -241,6 +241,7 @@ def train_unizero_segment(
         model_path: Optional[str] = None,
         max_train_iter: Optional[int] = int(1e10),
         max_env_step: Optional[int] = int(1e10),
+        experiment=None,
 ) -> 'Policy':
     """
     Overview:
@@ -291,7 +292,7 @@ def train_unizero_segment(
     evaluator_env = create_env_manager(cfg.env.manager, [partial(env_fn, cfg=c) for c in evaluator_env_cfg])
 
     collector_env.seed(cfg.seed)
-    evaluator_env.seed(cfg.seed, dynamic_seed=False)
+    evaluator_env.seed(getattr(experiment, 'evaluation_seed', cfg.policy.get('evaluation_seed', cfg.seed)), dynamic_seed=False)
     set_pkg_seed(cfg.seed, use_cuda=torch.cuda.is_available())
 
     policy = create_policy(cfg.policy, model=model, enable_field=['learn', 'collect', 'eval'])
@@ -300,7 +301,7 @@ def train_unizero_segment(
     resume_train_iter, resume_envstep = 0, 0
     if model_path is not None:
         logging.info(f'Loading model from {model_path} begin...')
-        checkpoint = torch.load(model_path, map_location=cfg.policy.device)
+        checkpoint = torch.load(model_path, map_location='cpu', weights_only=False)
         if isinstance(checkpoint, dict) and 'model' in checkpoint:
             # Learner checkpoint: {'model', 'target_model', 'optimizer_world_model', 'last_iter',
             # 'last_step'}. UniZeroPolicy._load_state_dict_learn expects exactly this dict (it reads
@@ -313,6 +314,9 @@ def train_unizero_segment(
             policy._learn_model.load_state_dict(checkpoint)
         logging.info(f'Loading model from {model_path} end! '
                      f'(resume_train_iter={resume_train_iter}, resume_envstep={resume_envstep})')
+
+    if experiment is not None:
+        experiment.prepare_policy(policy)
 
     # Create worker components: learner, collector, evaluator, replay buffer, commander
     if get_rank() == 0:
@@ -380,6 +384,10 @@ def train_unizero_segment(
         'reanalyze/roots_refreshed': 0.0,
     }
     last_evaluated_train_iter = None
+    last_eval_envstep = None
+    eval_interval_envsteps = cfg.policy.get('eval_interval_envsteps')
+    if eval_interval_envsteps is not None and eval_interval_envsteps <= 0:
+        raise ValueError('eval_interval_envsteps must be positive')
     buffer_reanalyze_freq, reanalyze_batch_size, reanalyze_partition = (
         _resolve_segment_reanalyze_settings(cfg.policy)
     )
@@ -397,7 +405,7 @@ def train_unizero_segment(
         world_size = 1
         rank = 0
 
-    while True:
+    while collector.envstep < max_env_step and learner.train_iter < max_train_iter:
         # Log buffer memory usage
         log_buffer_memory_usage(learner.train_iter, replay_buffer, tb_logger)
 
@@ -423,14 +431,22 @@ def train_unizero_segment(
             collect_kwargs['epsilon'] = epsilon_greedy_fn(collector.envstep)
 
         # Evaluate policy performance
-        if _should_evaluate_at_train_iter(
-            learner.train_iter, last_evaluated_train_iter, evaluator
-        ):
-            save_ckpt_fn = learner.save_checkpoint if getattr(cfg.policy, 'save_ckpt_in_eval', True) else None
-            stop, reward = evaluator.eval(save_ckpt_fn, learner.train_iter, collector.envstep)
-            last_evaluated_train_iter = learner.train_iter
-            if stop:
+        if experiment is not None:
+            if experiment.before_collect(learner, collector, evaluator, replay_buffer):
                 break
+        else:
+            if eval_interval_envsteps is None:
+                due = _should_evaluate_at_train_iter(learner.train_iter, last_evaluated_train_iter, evaluator)
+            else:
+                due = (last_eval_envstep is None or
+                       collector.envstep // eval_interval_envsteps > last_eval_envstep // eval_interval_envsteps)
+            if due:
+                save_ckpt_fn = learner.save_checkpoint if getattr(cfg.policy, 'save_ckpt_in_eval', True) else None
+                stop, _ = evaluator.eval(save_ckpt_fn, learner.train_iter, collector.envstep)
+                last_evaluated_train_iter = learner.train_iter
+                last_eval_envstep = collector.envstep
+                if stop:
+                    break
 
         # Collect new data
         new_data = collector.collect(train_iter=learner.train_iter, policy_kwargs=collect_kwargs)
@@ -516,6 +532,8 @@ def train_unizero_segment(
 
                 train_data.append(learner.train_iter)
                 log_vars = learner.train(train_data, collector.envstep)
+                if experiment is not None:
+                    experiment.record_update(log_vars)
 
                 if cfg.policy.use_priority:
                     replay_buffer.update_priority(train_data, log_vars[0]['value_priority_orig'])
@@ -529,6 +547,11 @@ def train_unizero_segment(
         if collector.envstep >= max_env_step or learner.train_iter >= max_train_iter:
             break
 
+    if experiment is not None:
+        experiment.finish(learner, collector, evaluator, replay_buffer)
+    elif eval_interval_envsteps is not None and last_eval_envstep != collector.envstep:
+        save_ckpt_fn = learner.save_checkpoint if getattr(cfg.policy, 'save_ckpt_in_eval', True) else None
+        evaluator.eval(save_ckpt_fn, learner.train_iter, collector.envstep)
     learner.call_hook('after_run')
     if cfg.policy.use_wandb:
         wandb.finish()

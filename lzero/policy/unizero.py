@@ -755,6 +755,7 @@ class UniZeroPolicy(MuZeroPolicy):
         # Legacy shared scalar-head setting. Uniform smoothing changes the decoded
         # scalar expectation, but removing it can destabilize value learning.
         label_smoothing_eps=0.1,
+        scalar_label_smoothing_mode='uniform',
         reward_label_smoothing_eps=None,
         value_label_smoothing_eps=None,
 
@@ -813,6 +814,7 @@ class UniZeroPolicy(MuZeroPolicy):
         # (bool) Whether to monitor extra statistics in tensorboard.
         monitor_extra_statistics=True,
         learner_replay_context=False,
+        learner_transition_context=False,
         restore_collect_history=False,
         # (bool) Whether replay-policy reanalysis should seed each MCTS root from the same
         # short observation/action context used online. Opt-in to preserve legacy targets.
@@ -847,6 +849,8 @@ class UniZeroPolicy(MuZeroPolicy):
         # However, for some environments with a fixed episode length, to ensure the accuracy of Q-value calculations,
         # we should set it to True to avoid the influence of the done flag.
         ignore_done=False,
+        # Train fixed-action segment roots with observed TD lookahead or a known terminal boundary.
+        replay_boundary_targets=False,
         # (int) How many updates(iterations) to train after collector's one collection.
         # Bigger "update_per_collect" means bigger off-policy.
         # collect data -> update policy-> collect data -> ...
@@ -1095,6 +1099,7 @@ class UniZeroPolicy(MuZeroPolicy):
         """
         self._reward_label_smoothing_eps = scalar_smoothing_eps(self._cfg, 'reward')
         self._value_label_smoothing_eps = scalar_smoothing_eps(self._cfg, 'value')
+        self._scalar_label_smoothing_mode = self._cfg.get('scalar_label_smoothing_mode', 'uniform')
         if self._cfg.optim_type == 'SGD':
             # Configure SGD optimizer
             self._optimizer_world_model = torch.optim.SGD(
@@ -1373,10 +1378,12 @@ class UniZeroPolicy(MuZeroPolicy):
         target_reward_categorical = phi_transform(
             self.reward_support, transformed_target_reward,
             label_smoothing_eps=self._reward_label_smoothing_eps,
+            smoothing_mode=self._scalar_label_smoothing_mode,
         )
         target_value_categorical = phi_transform(
             self.value_support, transformed_target_value,
             label_smoothing_eps=self._value_label_smoothing_eps,
+            smoothing_mode=self._scalar_label_smoothing_mode,
         )
 
         # Prepare batch for GPT model
@@ -1396,6 +1403,9 @@ class UniZeroPolicy(MuZeroPolicy):
         batch_for_gpt['rewards'] = target_reward_categorical[:, :-1]
         batch_for_gpt['mask_padding'] = mask_batch == 1.0  # 0 means invalid padding data
         batch_for_gpt['mask_padding'] = batch_for_gpt['mask_padding'][:, :-1]
+        if self._cfg.get('learner_transition_context', False):
+            batch_for_gpt['transition_mask'] = torch.as_tensor(current_batch[9], device=self._cfg.device, dtype=torch.bool)
+            batch_for_gpt['final_observation'] = batch_for_gpt['observations'][:, -1]
         batch_for_gpt['observations'] = batch_for_gpt['observations'][:, :-1]
         batch_for_gpt['ends'] = torch.zeros(batch_for_gpt['mask_padding'].shape, dtype=torch.long,
                                             device=self._cfg.device)

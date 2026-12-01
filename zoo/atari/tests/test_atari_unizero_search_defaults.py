@@ -13,7 +13,6 @@ def assert_full_context(config):
     assert world.mcts_cache_by_node is True
     assert world.rebuild_kv_window_from_tokens is True
     assert world.replay_context_use_prediction_window is True
-    assert policy.eval_mcts_deterministic is False
     if config.env.env_id in ('ALE/Pong-v5', 'PongNoFrameskip-v4'):
         assert config.env.stop_value == 19
 
@@ -24,6 +23,7 @@ def test_single_task_entry_search_settings(name):
     module = import_module('zoo.atari.config.' + name)
     config = module.main_config if hasattr(module, 'main_config') else module.build_config('ALE/MsPacman-v5')[0]
     assert_full_context(config)
+    assert config.policy.eval_mcts_deterministic == (name in ('atari_unizero_config', 'atari_unizero_segment_config'))
 
 
 def test_stack4_builds_independent_config_with_single_frame_env_space():

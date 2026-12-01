@@ -246,8 +246,10 @@ class ReanalysisContextMixin:
             return multi_task_head[head_index]
         return getattr(self, name)
 
-    def learner_decision_logits(self, observations, actions, prefix):
+    def learner_decision_logits(self, observations, actions, prefix, include_transitions=False):
         """Score each learner root using its observed rollout prefix and the online prediction window."""
+        if include_transitions and (not self.rebuild_kv_window_from_tokens or self.config.rotary_emb):
+            raise ValueError('Contextual transition training requires the exact absolute-position KV window')
         frames, previous_actions, lengths = prefix
         batch, horizon = actions.shape
         history = (self.context_length - 2) // 2
@@ -272,6 +274,7 @@ class ReanalysisContextMixin:
         tokens = torch.stack((states, embedded_actions), dim=2).flatten(1, 2)
         available = np.minimum(history, lengths[:, None] + np.arange(horizon))
         result_indices, policies, values = [], [], []
+        rewards, next_states = [], []
         for n in np.unique(available):
             rows, steps = np.nonzero(available == n)
             row = torch.as_tensor(rows, device=roots.device)
@@ -284,10 +287,24 @@ class ReanalysisContextMixin:
                 pi, val = checkpoint(self._learner_root_heads, context, use_reentrant=False)
                 policies.append(pi)
                 values.append(val)
+                if include_transitions:
+                    outgoing = tokens[ids, left + width].unsqueeze(1)
+                    reward, state = checkpoint(self._learner_transition_heads, context, outgoing, use_reentrant=False)
+                    rewards.append(reward)
+                    next_states.append(state)
             result_indices.append(row * horizon + step)
         order = torch.cat(result_indices).argsort()
-        return (torch.cat(policies)[order].reshape(batch, horizon, -1),
-                torch.cat(values)[order].reshape(batch, horizon, -1))
+        heads = [policies, values, rewards, next_states] if include_transitions else [policies, values]
+        return tuple(torch.cat(parts)[order].reshape(batch, horizon, -1) for parts in heads)
+
+    def _learner_transition_heads(self, root_context, outgoing):
+        # The online cache retains 17 of 19 tokens at a saturated 20-token root.
+        # The outgoing action sees exactly this retained window.
+        retained = root_context[:, -(self.context_length - 3):]
+        hidden = self._open_loop_hidden(torch.cat((retained, outgoing), dim=1))[:, -1:]
+        reward = self.head_rewards(hidden, num_steps=1, prev_steps=1)[:, 0]
+        state = self.head_observations(hidden, num_steps=1, prev_steps=1)[:, 0]
+        return reward, state
 
     def _learner_root_heads(self, context):
         positioned, start = self._position_root_context_batch(context)

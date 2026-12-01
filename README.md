@@ -250,7 +250,7 @@ Train a UniZero agent to play [Pong](https://gymnasium.farama.org/environments/a
 
 ```bash
 cd LightZero
-python3 -u zoo/atari/config/atari_unizero_segment_config.py
+python3 -m zoo.atari.config.atari_unizero_segment_config --env ALE/Pong-v5
 ```
 
 ### Experimental Async Segment Training

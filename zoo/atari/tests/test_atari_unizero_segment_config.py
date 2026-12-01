@@ -12,17 +12,24 @@ def _unizero_policy():
     return UniZeroPolicy
 
 
-def test_mspacman_keeps_training_recipe_without_unproven_objectives():
+def test_mspacman_defaults_to_history_td5():
     config, create_config, max_env_step = atari_unizero_segment_config.build_config(
         env_id='ALE/MsPacman-v5', seed=0
     )
 
     policy_config = config.policy
     world_model_config = policy_config.model.world_model_cfg
-    assert max_env_step == int(3e6)
+    assert max_env_step == 10_000_000
     assert config.env.collector_env_num == 8
-    assert config.env.evaluator_env_num == 3
-    assert config.env.n_evaluator_episode == 3
+    assert config.env.evaluator_env_num == 6
+    assert config.env.n_evaluator_episode == 6
+    assert config.env.collector_episode_life and not config.env.clip_rewards
+    assert config.env.collector_reward_scale == 0.1
+    assert policy_config.td_steps == 5
+    assert policy_config.learner_replay_context and policy_config.learner_transition_context
+    assert policy_config.restore_collect_history and policy_config.replay_boundary_targets
+    assert policy_config.scalar_label_smoothing_mode == 'uniform'
+    assert policy_config.eval_interval_envsteps == 100_000
     assert policy_config.num_segments == 8
     assert policy_config.game_segment_length == 200
     assert policy_config.batch_size == 256
@@ -30,8 +37,8 @@ def test_mspacman_keeps_training_recipe_without_unproven_objectives():
     assert policy_config.num_unroll_steps == 10
     assert policy_config.num_simulations == 50
     assert policy_config.collect_num_simulations == 25
-    assert policy_config.eval_mcts_deterministic is False
-    assert policy_config.evaluator_env_num == 3
+    assert policy_config.eval_mcts_deterministic is True
+    assert policy_config.evaluator_env_num == 6
     assert policy_config.eval_freq == int(1e4)
     assert policy_config.fixed_temperature_value == 0.25
     assert policy_config.obs_loss_weight == 10.0
@@ -41,12 +48,12 @@ def test_mspacman_keeps_training_recipe_without_unproven_objectives():
     assert policy_config.grad_clip_mode == 'global'
     assert config.exp_name.endswith(
         '_stabfix_rebuildkv_noctxreanalyze_reanalyze2e-10_'
-        'nobootctx_olc0_noper_noaug_seed0_3m'
+        'bootctx_olc0_noper_noaug_seed0_10m'
     )
     assert policy_config.use_adaptive_entropy_weight is False
-    assert policy_config.use_continuous_label_smoothing is False
+    assert policy_config.use_continuous_label_smoothing is True
     assert policy_config.policy_ls_eps_start == policy_config.policy_ls_eps_end == 0.0
-    assert policy_config.bootstrap_value_context is False
+    assert policy_config.bootstrap_value_context is True
     assert policy_config.buffer_reanalyze_freq == 2e-10
     assert policy_config.reanalyze_batch_size == 160
     assert policy_config.reanalyze_partition == 0.75
@@ -63,10 +70,8 @@ def test_mspacman_keeps_training_recipe_without_unproven_objectives():
     assert world_model_config.policy_entropy_weight == 0.005
     assert create_config.policy.type == 'unizero'
 
-    # Diagnostics, cache-isolation ablations, and resume tooling stay out of the
-    # stable config; they belong to the experimental launcher.
     assert 'gradient_diagnostic_freq' not in policy_config
-    assert 'open_loop_diagnostic_freq' not in world_model_config
+    assert world_model_config.open_loop_diagnostic_freq == 1000
     assert 'contextual_reanalysis' not in policy_config
     assert 'isolate_eval_cache' not in policy_config
 
@@ -84,12 +89,13 @@ def test_pong_preserves_measured_search_recipe_and_avoids_failed_scalar_changes(
     assert max_env_step == 400000
     assert config.env.stop_value == 19
     assert config.env.eval_max_episode_steps == 12000
-    assert config.env.n_evaluator_episode == 3
-    assert policy.eval_freq == 2000  # Learner updates, approximately 20k env steps.
+    assert config.env.n_evaluator_episode == 6
+    assert policy.eval_interval_envsteps == 20_000
     assert policy.use_continuous_label_smoothing is True
     assert policy.continuous_ls_eps == 0.05
-    assert policy.reward_label_smoothing_eps == policy.value_label_smoothing_eps == 0.1
-    assert policy.bootstrap_value_context is False
+    assert policy.label_smoothing_eps == 0.1
+    assert policy.reward_label_smoothing_eps is None and policy.value_label_smoothing_eps is None
+    assert policy.bootstrap_value_context is True
     defaults = _unizero_policy().config
     assert 'compensate_scalar_label_smoothing' not in defaults
     assert 'value_label_smoothing_mode' not in defaults
@@ -108,19 +114,16 @@ def test_mspacman_legacy_alias_uses_the_same_training_recipe():
 @pytest.mark.parametrize('env_id', [
     'ALE/Pong-v5', 'PongNoFrameskip-v4', 'ALE/MsPacman-v5', 'MsPacmanNoFrameskip-v4',
 ])
-def test_episode_entry_uses_cache_fix_without_transplanting_segment_recipe(monkeypatch, env_id):
+def test_public_entry_runs_history_segment_recipe(monkeypatch, env_id):
     import lzero.entry
 
     captured = {}
-    monkeypatch.setattr(lzero.entry, 'train_unizero', lambda configs, **kwargs: captured.update(config=configs[0]))
+    monkeypatch.setattr(lzero.entry, 'train_unizero_segment',
+                        lambda configs, **kwargs: captured.update(config=configs[0], budget=kwargs['max_env_step']))
     atari_unizero_config.main(env_id)
-    policy = captured['config'].policy
-    assert policy.model.world_model_cfg.mcts_cache_by_node is True
-    assert policy.model.world_model_cfg.context_length == 20
-    assert policy.model.world_model_cfg.rebuild_kv_window_from_tokens is True
-    assert policy.eval_mcts_deterministic is False
-    assert policy.batch_size == 64
-    assert policy.replay_ratio == 0.25
+    cfg, _, budget = atari_unizero_segment_config.build_config(env_id)
+    assert captured == {'config': cfg, 'budget': budget}
+    assert cfg.policy.td_steps == 5 and cfg.policy.learner_transition_context
 
 
 def test_stable_segment_config_allows_max_env_step_override():
@@ -144,7 +147,7 @@ def test_stable_segment_config_resolves_fixed_augmentation_and_unique_run_name()
     assert config.policy.grad_clip_mode == 'separate_encoder'
     assert config.exp_name.endswith(
         '_stabfix_rebuildkv_noctxreanalyze_reanalyze2e-10_'
-        'nobootctx_olc0_noper_fixed-aug_seed0_0.4m'
+        'bootctx_olc0_noper_fixed-aug_seed0_0.4m'
     )
 
     overridden, _, _ = atari_unizero_segment_config.build_config(

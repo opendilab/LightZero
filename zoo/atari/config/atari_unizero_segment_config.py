@@ -1,15 +1,8 @@
-"""Stable UniZero Atari segment configuration.
+"""Default single-task Atari UniZero recipe with history-conditioned TD(5) targets.
 
-Pong uses the search_full_context recipe: a 20-token context, exact KV windows
-and search-node cache identity. Seeds 0/1 reached mean reward >=19 in
-100,397/120,501 steps and 3.84/4.58 hours. The control took 400,364/81,086
-steps and 13.86/2.45 hours; the chosen recipe was more consistent across these
-two seeds, not the fastest individual run or a proven universal optimum.
-Pong stops at 19, with a default 400k-step budget.
-Other Atari games share these search defaults for fresh runs; their long-horizon
-improvements remain unproven. Training losses and replay settings are unchanged.
-Contextual bootstrap, reanalysis and auxiliary rollout losses remain opt-in in
-``atari_unizero_segment_experimental_config.py``.
+Training uses episodic lives, unclipped rewards scaled by 0.1 and aligned
+observation-action histories for decisions, transitions and bootstrapping.
+Six complete games are evaluated in original score units.
 """
 
 from easydict import EasyDict
@@ -36,16 +29,13 @@ def build_config(
     # begin of the most frequently changed config specified by the user
     # ==============================================================
     collector_env_num = 8
-    # A small evaluation budget for iteration, not a multi-seed performance claim.
-    evaluator_env_num = 3
-    # Production evaluation uses learner updates, unlike the audit's 20k
-    # env-step schedule. At replay_ratio=.1, 2k updates is roughly 20k steps.
+    evaluator_env_num = 6
     eval_freq = 2000 if is_pong else int(1e4)
     num_segments = 8
     game_segment_length = 200
     num_simulations = 50
     collect_num_simulations = 25
-    max_env_step = int(4e5) if is_pong else int(3e6)
+    max_env_step = int(4e5) if is_pong else 10_000_000
     batch_size = 256
     num_unroll_steps = 10
     infer_context_length = num_unroll_steps
@@ -69,6 +59,9 @@ def build_config(
                 env_id=env_id,
                 observation_shape=(3, 64, 64),
                 gray_scale=False,
+                collector_episode_life=True,
+                collector_reward_scale=0.1,
+                clip_rewards=False,
                 collector_env_num=collector_env_num,
                 evaluator_env_num=evaluator_env_num,
                 n_evaluator_episode=evaluator_env_num,
@@ -114,6 +107,8 @@ def build_config(
                         root_cache_key_round_decimals=0,
                         # Auxiliary rollout objectives have no demonstrated joint
                         # sample/time benefit for these defaults.
+                        open_loop_diagnostic_freq=1000,
+                        open_loop_diagnostic_batch_size=16,
                         open_loop_consistency_loss_weight=0,
                         open_loop_consistency_batch_size=8,
                         open_loop_consistency_horizon=4,
@@ -140,9 +135,14 @@ def build_config(
                 empty_cuda_cache_on_cache_reset=True,
                 num_simulations=num_simulations,
                 collect_num_simulations=collect_num_simulations,
-                # Match MuZero's tree tie rule. Final evaluation actions remain
-                # greedy, without root noise; this is an evaluation protocol choice.
-                eval_mcts_deterministic=False,
+                eval_num_simulations=num_simulations,
+                eval_mcts_deterministic=True,
+                td_steps=5,
+                learner_replay_context=True,
+                learner_transition_context=True,
+                restore_collect_history=True,
+                replay_boundary_targets=True,
+                bootstrap_value_context=True,
                 fixed_temperature_value=0.25,
                 obs_loss_weight=10.0,
                 value_loss_weight=0.5,
@@ -151,14 +151,13 @@ def build_config(
                 use_augmentation=use_augmentation,
                 augmentation=['shift', 'intensity'],
                 use_adaptive_entropy_weight=False,
-                # Preserve the measured Pong search recipe (policy epsilon .05).
-                # MsPacman retains its explicitly disabled policy smoothing.
                 policy_ls_eps_start=0.0,
                 policy_ls_eps_end=0.0,
                 label_smoothing_eps=0.1,
-                reward_label_smoothing_eps=0.1,
-                value_label_smoothing_eps=0.1,
-                use_continuous_label_smoothing=is_pong,
+                reward_label_smoothing_eps=None,
+                value_label_smoothing_eps=None,
+                scalar_label_smoothing_mode='uniform',
+                use_continuous_label_smoothing=True,
                 continuous_ls_eps=0.05,
                 monitor_norm_freq=10000,
                 use_enhanced_policy_monitoring=True,
@@ -170,17 +169,25 @@ def build_config(
                 reanalyze_search_chunk_size=collector_env_num,
                 reanalyze_batch_size=reanalyze_batch_size,
                 reanalyze_partition=reanalyze_partition,
-                # Full-context bootstrap did not improve Pong time-to-19 over
-                # the full-context-only recipe; keep it opt-in.
-                bootstrap_value_context=False,
+                use_wandb=False,
+                ignore_checkpoint_save_errors=False,
+                periodic_ckpt_keep_last=2,
+                log_metric=True,
+                tb_log_all=False,
+                tb_metric_filter={name: True for name in (
+                    'loss/total', 'loss/policy', 'loss/value', 'loss/reward', 'simulation/depth_mean',
+                    'reanalyze/count', 'cache/root_hit_rate', 'eval/mean_return', 'analysis/open_loop_exposure_ratio',
+                )},
                 # Environment settings
                 collector_env_num=collector_env_num,
                 evaluator_env_num=evaluator_env_num,
                 eval_freq=eval_freq,
+                eval_interval_envsteps=20_000 if is_pong else 100_000,
+                evaluation_seed=0,
                 replay_buffer_size=int(5e5),
                 # Policy checkpoints omit the replay buffer. Refill a small diverse
                 # on-policy window before updating a resumed mature model.
-                resume_buffer_min_transitions=100000,
+                resume_buffer_min_transitions=10000,
             ),
         )
     )
@@ -223,11 +230,11 @@ def build_config(
         bootstrap_tag = 'bootctx' if policy_config.bootstrap_value_context else 'nobootctx'
         priority_tag = 'per' if policy_config.use_priority else 'noper'
         run_name = (
-            f'{game_name}_uz_h{num_unroll_steps}_ctx{infer_context_length}'
+            f'{game_name}_uz_history_td5_h{num_unroll_steps}_ctx{infer_context_length}'
             f'_nlayer{num_layers}_gsl{game_segment_length}_bs{batch_size}'
             f'_rr{replay_ratio:g}_temp{policy_config.fixed_temperature_value:g}'
             f'_obs{policy_config.obs_loss_weight:g}_value{policy_config.value_loss_weight:g}'
-            f'_nodecache{int(world_model_config.mcts_cache_by_node)}_policyls{0.05 if is_pong else 0:g}'
+            f'_nodecache{int(world_model_config.mcts_cache_by_node)}_policyls{policy_config.continuous_ls_eps:g}'
             f'_{stab_fix_tag}_{rebuild_kv_tag}_{contextual_reanalysis_tag}'
             f'_reanalyze{policy_config.buffer_reanalyze_freq:g}_{bootstrap_tag}'
             f'_olc{world_model_config.open_loop_consistency_loss_weight:g}'
@@ -268,7 +275,7 @@ def main(
     )
 
 
-if __name__ == '__main__':
+def cli():
     import argparse
 
     parser = argparse.ArgumentParser(description='Train the stable UniZero Atari baseline or fixed-augmentation recipe.')
@@ -296,7 +303,7 @@ if __name__ == '__main__':
         '--max-env-step',
         type=int,
         default=None,
-        help='Override the default env-step budget: 400000 for Pong, 3000000 for other games.',
+        help='Override the default env-step budget: 400000 for Pong, 10000000 for other games.',
     )
     args = parser.parse_args()
     main(
@@ -307,3 +314,7 @@ if __name__ == '__main__':
         grad_clip_mode_override=args.grad_clip_mode,
         run_name=args.run_name,
     )
+
+
+if __name__ == '__main__':
+    cli()

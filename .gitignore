@@ -1475,3 +1475,4 @@ zoo/jericho/envs/z-machine-games-master
 
 # Host migration backups and experiment checkpoints are transferred separately.
 /handoff_artifacts/
+/archive/

@@ -1,6 +1,8 @@
 """Return diagnostics preserve the learning reward and label its actual unit."""
 
-import gym
+import copy
+
+import gymnasium as gym
 import numpy as np
 import pytest
 
@@ -77,3 +79,26 @@ def test_clipped_custom_wrapper_cannot_fabricate_raw_return(monkeypatch):
 
 def test_unannotated_environments_have_no_inferred_unit():
     assert explicit_return_metrics({'eval_episode_return': 7., 'raw_episode_return': 7.}) == {}
+
+
+@pytest.mark.parametrize('clip,scale,expected', [(True, 1., [1, 1, -1, 0]),
+                                                (False, .1, [1, 20, -.5, 0])])
+def test_factories_keep_collector_units_out_of_evaluation(monkeypatch, clip, scale, expected):
+    def wrap(cfg, episode_life, clip_rewards):
+        base = RawRewardInfoWrapper(RewardSequence())
+        return ClipRewardWrapper(base) if clip_rewards else base
+
+    monkeypatch.setattr(env_module, 'wrap_lightzero', wrap)
+    cls = env_module.AtariEnvLightZero
+    cfg = cls.default_config()
+    cfg.update(env_id='test', observation_shape=(3, 2, 2), clip_rewards=clip, collector_reward_scale=scale)
+    for env_cfg, rewards in [(cls.create_collector_env_cfg(copy.deepcopy(cfg))[0], expected),
+                             (cls.create_evaluator_env_cfg(copy.deepcopy(cfg))[0], [10, 200, -5, 0])]:
+        env = cls(env_cfg)
+        try:
+            env.reset()
+            steps = [env.step(0) for _ in rewards]
+            assert [float(t.reward) for t in steps] == rewards
+            assert steps[-1].info['raw_episode_return'] == 205.
+        finally:
+            env.close()

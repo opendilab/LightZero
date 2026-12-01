@@ -1,17 +1,13 @@
-"""Episode-collector UniZero example.
-
-For the measured Pong / MsPacman segment recipes, use
-``atari_unizero_segment_config.py``. Their sample/time results do not transfer
-automatically to this example's different replay and training budget.
-"""
+"""Default single-task Atari entry point and the episode-collector comparison recipe."""
 
 from easydict import EasyDict
 
+from zoo.atari.config.atari_unizero_segment_config import build_config, cli, main
 from zoo.atari.config.atari_env_action_space_map import atari_env_action_space_map
 from zoo.atari.config._atari_unizero_search import full_context_world_model_config
 
 
-def build_config(env_id='PongNoFrameskip-v4', seed=0):
+def build_episode_config(env_id='PongNoFrameskip-v4', seed=0):
     action_space_size = atari_env_action_space_map[env_id]
 
     # ==============================================================
@@ -115,18 +111,5 @@ def build_config(env_id='PongNoFrameskip-v4', seed=0):
     return main_config, create_config, max_env_step
 
 
-def main(env_id='PongNoFrameskip-v4', seed=0):
-    main_config, create_config, max_env_step = build_config(env_id, seed)
-    from lzero.entry import train_unizero
-    train_unizero([main_config, create_config], seed=seed, model_path=main_config.policy.model_path, max_env_step=max_env_step)
-
-
-if __name__ == "__main__":
-    import argparse
-    parser = argparse.ArgumentParser(description='Process some environment.')
-    parser.add_argument('--env', type=str, help='The environment to use', default='PongNoFrameskip-v4')
-    parser.add_argument('--seed', type=int, help='The seed to use', default=0)
-    args = parser.parse_args()
-
-    main(args.env, args.seed)
-
+if __name__ == '__main__':
+    cli()

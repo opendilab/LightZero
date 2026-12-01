@@ -1042,11 +1042,14 @@ class MuZeroPolicy(Policy):
         Returns:
             - state_dict (:obj:`Dict[str, Any]`): The dict of current policy learn state, for saving and restoring.
         """
-        return {
+        state = {
             'model': self._learn_model.state_dict(),
             'target_model': self._target_model.state_dict(),
             'optimizer': self._optimizer.state_dict(),
         }
+        if self._cfg.piecewise_decay_lr_scheduler:
+            state['lr_scheduler'] = self.lr_scheduler.state_dict()
+        return state
 
     def _load_state_dict_learn(self, state_dict: Dict[str, Any]) -> None:
         """
@@ -1058,6 +1061,13 @@ class MuZeroPolicy(Policy):
         self._learn_model.load_state_dict(state_dict['model'])
         self._target_model.load_state_dict(state_dict['target_model'])
         self._optimizer.load_state_dict(state_dict['optimizer'])
+        if 'last_iter' in state_dict:
+            self._target_model.reset_state(target_update_count=state_dict['last_iter'])
+        if self._cfg.piecewise_decay_lr_scheduler:
+            if 'lr_scheduler' in state_dict:
+                self.lr_scheduler.load_state_dict(state_dict['lr_scheduler'])
+            elif 'last_iter' in state_dict:
+                self.lr_scheduler.last_epoch = state_dict['last_iter']
 
     def __del__(self):
         if self._cfg.model.analysis_sim_norm:

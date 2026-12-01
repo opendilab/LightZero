@@ -128,3 +128,26 @@ def test_outer_macro_action_advances_exactly_four_frames_and_sums_rewards():
     assert base_env.frames == 4
     assert reward == 1.0 + 2.0 + 3.0 + 4.0
     assert done is False
+
+
+def test_time_limit_preserves_the_reason_for_reset():
+    from zoo.atari.envs.atari_wrappers import TimeLimit
+
+    class BoundaryEnv(gymnasium.Env):
+        action_space = gymnasium.spaces.Discrete(3)
+        observation_space = gymnasium.spaces.Discrete(1)
+
+        def reset(self, **kwargs):
+            return 0, {}
+
+        def step(self, action):
+            return 0, 1., action == 1, action == 2, {}
+
+    for limit, action, expected_done, expected_truncated in [
+        (1, 0, True, True), (1, 1, True, False), (2, 2, True, True), (None, 0, False, False)
+    ]:
+        env = TimeLimit(GymnasiumToGymWrapper(BoundaryEnv()), max_episode_steps=limit)
+        env.reset()
+        _, _, done, info = env.step(action)
+        assert done is expected_done
+        assert info.get('TimeLimit.truncated', False) is expected_truncated

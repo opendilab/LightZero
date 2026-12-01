@@ -1,0 +1,39 @@
+# UniZero Atari 默认配置与 MsPacman 10M 实验
+
+从仓库根目录启动单任务 Atari 训练。MsPacman 和 Qbert 的默认预算为一千万个环境决策步，每步重复四帧。Pong 的预算为 400k 步，六局均分达到 19 时停止。可以用 `--max-env-step` 覆盖预算。
+
+```bash
+python -m zoo.atari.config.atari_unizero_segment_config --env ALE/MsPacman-v5 --seed 0
+```
+
+## 默认的 history TD5 配方
+
+| 环节 | 设置 |
+|---|---|
+| 环境与奖励 | 单帧 RGB 64×64，按命训练。训练奖励为原分 × 0.1，保留豆子、能量豆和吃鬼的相对价值。评估跑完整游戏，报告原分 |
+| 决策与转移 | Transformer 上下文 20 个 token。采集、回放决策、奖励与后继状态预测、目标网络估值使用对齐的观测和动作历史 |
+| 学习与搜索 | TD5、unroll 10、batch 256、500k 回放、replay ratio 0.1。采集和评估分别搜索 25 和 50 次。奖励与价值使用均匀平滑 0.1，策略标签使用 0.05 |
+| 评估 | 每 100k 决策步六局，Pong 每 20k 步六局，在采集批次边界触发。常规评估使用固定种子。比较时报告相同预算的窗口均分以及独立训练种子 |
+
+存储切段和环境时间截断处，最后一张真实图像可以为 TD 目标提供 bootstrap 值。真正终止时结清尾部回报。有实际奖励和真实后继帧的动作可训练奖励及下一状态预测。补齐张量长度的帧不提供监督。[回放边界测试](../lzero/mcts/tests/test_unizero_replay_boundaries.py) · [训练配置](../zoo/atari/config/atari_unizero_segment_config.py)
+
+## 已观察到的结果
+
+| 实验 | 相同预算下的观测 |
+|---|---|
+| MsPacman，seed 0 | 0.1M 至 0.5M 的五次六局均分依次为 955、1,385、1,423、1,598、2,038。0.5M 的 TD5 对照为 1,680，对照的转移头只读取采样片段内的历史 |
+| Pong，seed 0 | 同配方在 281,341 步达到六局均分 19，对照在约 0.28M 步为 5 |
+| 历史 MuZero MsPacman | 5.70M 步时三局均分 3,087。同期 UniZero 旧基线在 5.90M 步六局均分 1,540。MuZero 使用四帧灰度、1M 回放、0.25 replay ratio，搜索学到的递归状态直接接受策略和价值监督 |
+
+这组结果支持采用 history TD5 作为当前起点。MsPacman 的 10M 后半程和跨训练种子的增益仍待验证。比较 (4M, 6M]、(6M, 8M]、(8M, 10M] 的窗口均分，有助于区分持续提升与单次高分。Qbert 沿用默认配方。MsPacman 的 `mspacman_history_local` 额外测试相邻档位平滑，在数值往返测试中，标量目标 40 由 33.40 修正到 40.00。训练得分的变化仍待验证。[标量投影测试](../lzero/policy/tests/test_scalar_target_smoothing.py)
+
+## 复现实验与恢复
+
+标准入口使用当前解释器和已安装的 LightZero、Atari ROM、C++ MCTS 扩展。要运行带恢复点及独立评估的实验，在专用的干净检出目录运行以下命令。不同训练种子使用不同的结果目录；同一机器上的结果目录可放在同一父目录以共享 GPU 锁。启动器在前台运行，可由进程管理器托管。
+
+```bash
+bash zoo/atari/entry/mspacman/launch.sh data_runs/seed0 history 0
+python -m zoo.atari.entry.mspacman.sweep status --root data_runs/seed0
+```
+
+可将 `history` 换为 `control`、`td30`、`history_td30`、`qbert_history` 或 `mspacman_history_local`。长训结束后，MsPacman 和 Qbert 的独立评估用最终断点在 30 个预留种子上报告逐局原分。恢复时加载模型、目标网络、优化器和计数，重新采集回放。实际配置在运行目录的 `recipe.json` 和每次尝试的 `total_config.py` 中。[启动器](../zoo/atari/entry/mspacman/launch.sh) · [独立评估](../zoo/atari/entry/mspacman/heldout.py)

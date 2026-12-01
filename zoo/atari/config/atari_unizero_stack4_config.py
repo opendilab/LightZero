@@ -1,5 +1,5 @@
 from zoo.atari.config.atari_env_action_space_map import atari_env_action_space_map
-from zoo.atari.config.atari_unizero_config import build_config
+from zoo.atari.config.atari_unizero_config import build_episode_config
 from zoo.atari.config._atari_unizero_search import full_context_world_model_config
 
 env_id = 'PongNoFrameskip-v4'  # You can specify any Atari game here
@@ -23,7 +23,7 @@ num_simulations = 50
 # end of the most frequently changed config specified by the user
 # ==============================================================
 
-atari_unizero_stack4_config, atari_unizero_create_config, _ = build_config(env_id)
+atari_unizero_stack4_config, atari_unizero_create_config, _ = build_episode_config(env_id)
 
 # Modify specific parts for stack4
 atari_unizero_stack4_config.exp_name = f'data_unizero/{env_id[:-14]}_stack4_unizero_upc{update_per_collect}-rr{replay_ratio}_H{num_unroll_steps}-Hinfer{infer_context_length}_bs{batch_size}_seed0'
