@@ -12,30 +12,14 @@ class SiblingInference:
     """Cache speculative predictions by tree edge for the lifetime of one search."""
 
     def __init__(self, model, roots, reward_transform, value_transform):
-        model._validate_open_loop_support('MCTS sibling inference')
-        if not model.mcts_cache_by_node:
-            raise ValueError('MCTS sibling inference requires node-keyed histories')
-        if model.transformer.use_register_token:
-            raise ValueError('MCTS sibling inference requires a causal context without register tokens')
         self.prefetch_hits = 0
         self.batches = 0
         self.edges_evaluated = 0
         self.model = model
         self.reward_transform = reward_transform
         self.value_transform = value_transform
-        self.contexts = {}
+        self.contexts = {(0, i): history for i, history in enumerate(model.mcts_root_token_contexts(roots))}
         self.predictions = {}
-        for root, latent in enumerate(roots):
-            env_ids = model.current_infer_env_ids
-            env = int(env_ids[root]) if env_ids is not None and root < len(env_ids) else root
-            key = model._root_cache_key(latent)
-            history = model.past_token_context_init_infer_envs[env].get(key)
-            if history is None:
-                history = torch.as_tensor(latent, device=model.device).reshape(-1, model.embed_dim)
-            elif model.reanalyze_phase and (env, key) in model._reanalysis_seeded_root_keys:
-                model._reanalysis_seeded_root_keys.remove((env, key))
-                model.reanalysis_root_seed_hit_count += 1
-            self.contexts[0, root] = history
 
     def search(self, roots, cfg, players):
         """Advance each tree through cache hits before batching its next inference miss."""
@@ -88,13 +72,10 @@ class SiblingInference:
         model = self.model
         contexts = torch.stack([self.contexts[parent] for parent, _ in edges])
         actions = torch.tensor([action for _, action in edges], device=model.device)
-        outgoing = model.act_embedding_table(actions).unsqueeze(1)
-        rewards, states = model._learner_transition_heads(contexts, outgoing)
-        next_context = torch.cat((model._trim_open_loop_context(contexts), outgoing, states.unsqueeze(1)), dim=1)
-        policies, values = model._learner_root_heads(next_context)
-        packed = torch.cat((self.reward_transform(rewards), self.value_transform(values), policies, states), dim=1)
+        rewards, states, policies, values, raw = model.predict_mcts_edges(contexts, actions)
+        packed = torch.cat((self.reward_transform(rewards).reshape(-1, 1),
+                            self.value_transform(values).reshape(-1, 1), policies, states), dim=1)
         outputs = packed.detach().cpu().numpy()
-        raw = model._trim_open_loop_context(next_context)
         for i, edge in enumerate(edges):
             reward, value = outputs[i, :2]
             policy = outputs[i, 2:2 + policies.size(1)].tolist()

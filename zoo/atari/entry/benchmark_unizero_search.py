@@ -31,6 +31,7 @@ def benchmark(config, checkpoint, width, seed, max_batches=None, simulations=Non
     model = UniZeroModel(**policy_cfg.model).cuda().eval()
     state = torch.load(checkpoint, map_location='cpu', weights_only=False)
     model.load_state_dict(state['model'], strict=True)
+    counters_at_save = {name: state.get(name) for name in ('last_step', 'last_iter')}
     del state
     policy = UniZeroPolicy(policy_cfg, model=model, enable_field=['collect', 'eval'])
     policy.pad_token_id = -1
@@ -91,10 +92,12 @@ def benchmark(config, checkpoint, width, seed, max_batches=None, simulations=Non
         raise ValueError('Timing requires at least one batch after warm-up')
     seconds = sum(t for _, t in timed)
     decisions = sum(n for n, _ in timed)
-    return dict(seed=seed, width=width, simulations=policy_cfg.eval_num_simulations, warmup_batches=warmup,
-                batches=len(timed), decisions=decisions, tree_seconds=seconds, decisions_per_second=decisions/seconds,
+    return dict(checkpoint=counters_at_save, torch_version=str(torch.__version__), cuda_version=torch.version.cuda,
+                gpu=torch.cuda.get_device_name(), seed=seed, width=width, simulations=policy_cfg.eval_num_simulations,
+                warmup_batches=warmup,
+                batches=len(timed), decisions=decisions, tree_seconds=seconds, decisions_per_second=decisions / seconds,
                 batch_median_ms=float(np.median([t for _, t in timed])) * 1000, counters=dict(counters),
-                episodes=[dict(seed=seed+i, decisions=steps[i], complete=i not in obs,
+                episodes=[dict(seed=seed + i, decisions=steps[i], complete=i not in obs,
                                return_raw=scores[i] if i not in obs else None, actions_sha256=digest.hexdigest())
                           for i, digest in enumerate(action_hashes)])
 

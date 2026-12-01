@@ -2172,6 +2172,34 @@ class WorldModel(
 
         return self.keys_values_wm_size_list
 
+    def mcts_root_token_contexts(self, roots):
+        """Retrieve the retained search prefix for each compact root in this batch."""
+        self._validate_open_loop_support('MCTS sibling inference')
+        if not self.mcts_cache_by_node or self.transformer.use_register_token:
+            raise ValueError('MCTS sibling inference requires node-keyed histories without register tokens')
+        contexts = []
+        env_ids = self.current_infer_env_ids
+        for root, latent in enumerate(roots):
+            env = int(env_ids[root]) if env_ids is not None and root < len(env_ids) else root
+            key = self._root_cache_key(latent)
+            history = self.past_token_context_init_infer_envs[env].get(key)
+            if history is None:
+                # Match the serial root-cache miss, including the first real observation.
+                history = torch.as_tensor(latent, device=self.device).reshape(-1, self.embed_dim)
+            elif self.reanalyze_phase and (env, key) in self._reanalysis_seeded_root_keys:
+                self._reanalysis_seeded_root_keys.remove((env, key))
+                self.reanalysis_root_seed_hit_count += 1
+            contexts.append(history)
+        return contexts
+
+    def predict_mcts_edges(self, contexts, actions):
+        """Score action edges and return observation-aligned histories for their children."""
+        outgoing = self.act_embedding_table(actions).unsqueeze(1)
+        rewards, states = self._learner_transition_heads(contexts, outgoing)
+        child_prefix = torch.cat((self._trim_open_loop_context(contexts), outgoing, states.unsqueeze(1)), dim=1)
+        policies, values = self._learner_root_heads(child_prefix)
+        return rewards, states, policies, values, self._trim_open_loop_context(child_prefix)
+
     def begin_mcts_search(self):
         """Give node identifiers a fresh search scope, preserving the real roots."""
         if self.use_new_cache_manager:
