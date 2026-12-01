@@ -1,0 +1,44 @@
+# UniZero Pong 的树内并行搜索
+
+`policy.mcts_sibling_batch_size` 控制同一个父节点一次最多预测多少个合法动作。默认值 1 使用原 C++ 搜索和 KV 缓存。宽度 3 适用于单任务、离散动作、单观测 token、绝对位置编码的 history TD5 配方。重新编译 Cython 扩展后，从仓库根目录运行：
+
+```bash
+python setup.py build_ext --inplace
+python -m zoo.atari.config.atari_unizero_config --env ALE/Pong-v5 --seed 0 --mcts-sibling-batch-size 3
+```
+
+每棵树独立执行 PUCT。在选中的边缺少预测时，调度器也取该父节点下先验最高的其他未访问合法动作，把多棵树的请求按历史长度合批。每条边从同一父节点的真实或想象历史预测奖励、后继、策略和值。结果只在本次搜索内按「根、父节点、动作」缓存。PUCT 选中一条边才会扩展节点并回传一次；命中缓存的树可以立即继续，其他树也能推进。采集和评估仍分别提交 25 和 50 次访问。预取可能增加实际预测的边数，速度取决于同批推理的开销和命中率。[调度与模型调用](../lzero/mcts/tree_search/unizero_siblings.py) · [串并行对照测试](../lzero/mcts/tests/test_unizero_sibling_search.py)
+
+## 方案依据
+
+| 工作 | 对这里的启示 |
+|---|---|
+| Mctx 对独立根做 `vmap`，依次推进每次模拟 | 现有 UniZero 也已经跨根合批。Pong 只有六个评估根，批量还能来自同一棵树的多个动作。[Mctx 搜索代码](https://github.com/google-deepmind/mctx/blob/main/mctx/_src/search.py) |
+| WU-UCT 记录尚未完成的访问；Batch MCTS 比较了 virtual mean 等选叶方法 | 同批选出多个叶子会改变后续 PUCT 所见的统计量。Pong 的访问预算很小，选用预测预取以保留逐次回传。[WU-UCT](https://arxiv.org/abs/1810.11755) · [并行误差分析](https://arxiv.org/abs/2006.08785) · [Batch MCTS](https://arxiv.org/abs/2104.04278) |
+| Lc0 的经典搜索用空余批容量预取网络结果，开发者也公开比较过批大小与碰撞对棋力的影响 | 可以把预测缓存与树统计分开。对于 UniZero，同一 latent 经不同历史到达时可能产生不同预测，缓存必须按树边区分。[Lc0 实现](https://github.com/LeelaChessZero/lc0/blob/master/src/search/classic/search.cc) · [对局测试](https://lczero.org/dev/wiki/batchsize---node-collisions-testing/) |
+| 自适应 DNN-MCTS 比较 CPU 树并行和 CPU/GPU 之间的批大小；MCTS-NC 将选择、扩展、模拟、回传都搬上 GPU | 前者说明需要在目标硬件上测整次搜索，后者在 Connect4、Gomoku 上使用廉价模拟。这里保留现有 C++ 树，优先合批 Transformer 推理。[自适应并行](https://arxiv.org/abs/2310.05313) · [MCTS-NC 论文](https://doi.org/10.1016/j.softx.2025.102139) · [开源实现](https://github.com/pklesk/mcts_numba_cuda) |
+| 2026 年的 Particle MCTS 将策略改进分解为适合 GPU 的并行粒子计算 | 它提供另一种扩展搜索预算的方法，也改变了搜索策略，需要单独验证训练目标和回报。[Particle MCTS](https://arxiv.org/abs/2605.08982) |
+
+## Pong 搜索实测
+
+使用原 history TD5 在 281,341 步的权重、六个固定种子（733001–733006）和同一张 GPU。每种设置先热身 4 批，再计时 64 批，共 384 个决策。50 次预算先串行后并行，25 次预算顺序相反。两档预算分别对照时，六个环境各自的全部 68 步动作哈希均相同。
+
+| 每根访问预算 | 宽度 1 总搜索时间 | 宽度 3 总搜索时间 | 搜索吞吐提升 |
+|---:|---:|---:|---:|
+| 25 | 24.25 s | 8.13 s | 2.98× |
+| 50 | 47.30 s | 14.44 s | 3.28× |
+
+以上两档均以确定性评估轨迹计时。采集阶段还包含根噪声、环境交互与回放写入，训练阶段另有 learner 耗时。
+
+## 复现比较
+
+用同一份 `total_config.py`、同一训练断点和种子，在同一卡上分别取宽度 1、3。下例测量 68 批中的后 64 批；去掉 `--max-batches` 即跑完整六局。计时边界覆盖 C++ 选边、神经网络、数据传输和回传；逐局动作哈希便于检验两种模式在相同环境种子上是否产生相同轨迹。真实学习曲线需从零训练，按决策步比较六局原分。
+
+```bash
+for width in 1 3; do
+    python -m zoo.atari.entry.benchmark_unizero_search \
+        --config "$RUN/total_config.py" --checkpoint "$CHECKPOINT" \
+        --width "$width" --simulations 50 --seed 733001 --max-batches 68 \
+        --output "pong-search-$width.json"
+done
+```

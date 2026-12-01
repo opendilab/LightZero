@@ -33,6 +33,8 @@ python -m zoo.atari.config.atari_unizero_segment_config --env ALE/MsPacman-v5 --
 
 显存充足时可选择实验组 `history_td5_fast`。它设置 `model.world_model_cfg.checkpoint_learner_context_heads=False`，保留上下文 Transformer 的前向激活供反向传播使用。搜索次数、训练目标、回放、batch 和数值精度沿用 history TD5。batch 256 的配对试验中，学习器峰值张量显存约由 9 GiB 增至 19 GiB。较小显存的设备可以使用默认的激活重计算。这里的计时依据为单次学习更新，长训总耗时受采集、评估及设备负载影响。
 
+Pong 支持按父节点合批预测多个动作，默认保留串行搜索。[并行选项、原理与复现方法](unizero_pong_parallel_search_zh.md)
+
 ## 复现实验与恢复
 
 标准入口使用当前解释器和已安装的 LightZero、Atari ROM、C++ MCTS 扩展。要运行带恢复点及独立评估的实验，在专用的干净检出目录运行以下命令。不同训练种子使用不同的结果目录；同一机器上的结果目录可放在同一父目录以共享 GPU 锁。启动器在前台运行，可由进程管理器托管。
