@@ -3,6 +3,7 @@ from typing import Optional, Tuple, Sequence, List
 import math
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from ding.torch_utils import MLP, ResBlock
 from ding.utils import MODEL_REGISTRY, SequenceType
 from numpy import ndarray

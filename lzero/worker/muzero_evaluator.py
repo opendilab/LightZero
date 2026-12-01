@@ -385,13 +385,12 @@ class MuZeroEvaluator(ISerialEvaluator):
                         dones[env_id] = done
                         if episode_timestep.done:
                             self._policy.reset([env_id])
-                            # Atari and the BaseEnv contract report cumulative return
-                            # under eval_episode_return; some text environments use score.
-                            reward = (episode_timestep.info['eval_episode_return']
-                                      if 'eval_episode_return' in episode_timestep.info
-                                      else episode_timestep.info['score'])
-                            saved_info = {'eval_episode_return': reward}
-                            saved_info.update(explicit_return_metrics(episode_timestep.info))
+                            episode_info = episode_timestep.info
+                            if 'episode_return_is_life' in episode_info:
+                                reward = episode_info['eval_episode_return']
+                            else:
+                                reward = episode_info['score'] if 'score' in episode_info else episode_info['eval_episode_return']
+                            saved_info = {'eval_episode_return': reward, **explicit_return_metrics(episode_info)}
                             if 'episode_info' in episode_timestep.info:
                                 saved_info.update(episode_timestep.info['episode_info'])
                             eval_monitor.update_info(env_id, saved_info)
