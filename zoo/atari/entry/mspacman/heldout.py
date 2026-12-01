@@ -40,7 +40,7 @@ def evaluate(job, device):
     if not status['last_eval'] or status['last_eval']['envstep'] != status['envstep']:
         raise ValueError('Final training evaluation has not been recorded.')
     cfg = EasyDict(runpy.run_path(str(attempt / 'total_config.py'))['exp_config'])
-    assert cfg.env.env_id == 'ALE/MsPacman-v5'
+    assert cfg.env.env_id == spec.get('env_id', 'ALE/MsPacman-v5')
     smoke = job.parent.name == 'validation'
     if not smoke:
         assert spec['budget'] == 10_000_000 and len(status['last_eval']['returns']) == 6

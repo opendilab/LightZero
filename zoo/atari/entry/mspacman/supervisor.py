@@ -79,10 +79,12 @@ def retryable(code, failure):
 def final_evaluation(job, spec):
     if not spec.get('heldout', True) or job.parent.name != 'runs' or (job / 'heldout/result.json').exists():
         return
-    gpu, lease = choose_gpu(Path(spec['gpu_lock_dir']), minimum_free_mib=spec['minimum_free_mib'])
-    while gpu is None:
+    while True:
+        gpu, lease = choose_gpu(Path(spec['gpu_lock_dir']), minimum_free_mib=spec['minimum_free_mib'],
+                                idle_only=spec.get('idle_gpu_only', False))
+        if gpu is not None:
+            break
         time.sleep(30)
-        gpu, lease = choose_gpu(Path(spec['gpu_lock_dir']), minimum_free_mib=spec['minimum_free_mib'])
     with lease, (job / 'heldout.log').open('a') as log:
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpu['uuid'], PYTHONPATH=str(job / 'source'),
                    OMP_NUM_THREADS='1', MKL_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')

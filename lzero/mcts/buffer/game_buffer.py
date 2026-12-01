@@ -704,6 +704,18 @@ class GameBuffer(ABC, object):
                 valid_transition_count = len(data)
         return min(valid_transition_count, self._cfg.game_segment_length)
 
+    def _td_bootstrap_state_count(self, segment):
+        """Exclusive upper bound on usable bootstrap state indices."""
+        if (not getattr(self._cfg, 'replay_boundary_targets', False)
+                or getattr(self._cfg, 'action_type', None) != 'fixed_action_space'
+                or not hasattr(segment, 'replay_tail_terminal')
+                or segment.replay_tail_terminal or getattr(self._cfg, 'use_root_value', False)):
+            return len(segment)
+        # N observed transitions can provide N+1 network inputs. The last
+        # one has no outgoing search statistics, but can supply V at a cut.
+        return min(len(segment.action_segment) + 1, len(segment.reward_segment) + 1,
+                   max(0, len(segment.obs_segment) - segment.frame_stack_num + 1))
+
     def _push_game_segment(self, data: Any, meta: Optional[dict] = None) -> None:
         """
         Overview:
@@ -727,7 +739,7 @@ class GameBuffer(ABC, object):
             # A target at t needs the stored state at t+td, unless the actual
             # episode ends first. Lookahead transitions are never replay roots.
             valid_len = data_length if data.replay_tail_terminal else min(
-                data_length, max(0, len(data.action_segment) - self._cfg.td_steps)
+                data_length, max(0, self._td_bootstrap_state_count(data) - self._cfg.td_steps)
             )
             data.sampleable_root_count = valid_len
         elif meta['done']:

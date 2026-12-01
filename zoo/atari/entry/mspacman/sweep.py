@@ -10,6 +10,7 @@ from zoo.atari.config.atari_unizero_segment_config import build_config
 
 ARMS = {'control': (False, 5), 'history': (True, 5), 'td30': (False, 30), 'history_td30': (True, 30)}
 ADDITIONAL_ARMS = ('muzero_mspacman', 'pong_control', 'pong_history')
+LONG_RUN_ARMS = ('mspacman_history_local', 'qbert_history')
 
 
 def write_once(path, value):
@@ -49,6 +50,11 @@ def prepare(root, seed, arms, smoke=False):
             cfg, create, _ = muzero_config('ALE/MsPacman-v5', seed, max_env_step_override=10_000_000,
                                            save_ckpt_after_iter_override=50000, periodic_ckpt_keep_last_override=2)
             cfg.policy.update(use_wandb=False, ignore_checkpoint_save_errors=False)
+        elif arm in LONG_RUN_ARMS:
+            env_id = 'ALE/Qbert-v5' if arm == 'qbert_history' else 'ALE/MsPacman-v5'
+            cfg, create = unizero_recipe(env_id, seed, True, 5)
+            if arm == 'mspacman_history_local':
+                cfg.policy.scalar_label_smoothing_mode = 'local'
         elif pong:
             cfg, create = unizero_recipe('ALE/Pong-v5', seed, arm == 'pong_history', 5)
         else:
@@ -72,6 +78,8 @@ def prepare(root, seed, arms, smoke=False):
                    gpu_lock_dir=str(root.parent / 'gpu_locks'), allow_score_stop=pong)
         if arm in ADDITIONAL_ARMS:
             spec.update(idle_gpu_only=True, heldout=False)
+        if arm in LONG_RUN_ARMS:
+            spec.update(idle_gpu_only=True, env_id=cfg.env.env_id)
         write_once(job / 'job.json', spec)
         link = job / 'source'
         if not link.exists():
@@ -116,7 +124,7 @@ if __name__ == '__main__':
     p.add_argument('action', choices=('prepare', 'status'))
     p.add_argument('--root', required=True, type=Path)
     p.add_argument('--seed', type=int, default=0)
-    p.add_argument('--arms', nargs='+', choices=[*ARMS, *ADDITIONAL_ARMS], default=list(ARMS))
+    p.add_argument('--arms', nargs='+', choices=[*ARMS, *ADDITIONAL_ARMS, *LONG_RUN_ARMS], default=list(ARMS))
     p.add_argument('--smoke', action='store_true')
     args = p.parse_args()
     if args.action == 'status':

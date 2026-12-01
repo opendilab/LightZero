@@ -39,3 +39,15 @@ def test_reward_and_value_overrides_are_independent_and_keep_legacy_compatibilit
 def test_invalid_scalar_smoothing_is_rejected(epsilon):
     with pytest.raises(ValueError, match='finite and in'):
         scalar_smoothing_eps(dict(value_label_smoothing_eps=epsilon), 'value')
+
+
+def test_local_smoothing_preserves_mean_and_mass_at_interior_and_endpoints():
+    support = DiscreteSupport(-3., 4.)
+    x = torch.tensor([[-4., -2.8, -1., 0., .25, 2.8, 4.]])
+    base = phi_transform(support, x)
+    smooth = phi_transform(support, x, .1, smoothing_mode='local')
+    assert (smooth >= 0).all()
+    torch.testing.assert_close(smooth.sum(-1), torch.ones_like(x))
+    torch.testing.assert_close((smooth * support.arange).sum(-1), x.clamp(-3, 3))
+    torch.testing.assert_close(smooth[:, [0, -1]], base[:, [0, -1]])
+    torch.testing.assert_close(smooth[0, 3, 2:5], torch.tensor([.05, .9, .05]))

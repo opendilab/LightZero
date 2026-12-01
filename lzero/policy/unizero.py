@@ -755,6 +755,7 @@ class UniZeroPolicy(MuZeroPolicy):
         # Legacy shared scalar-head setting. Uniform smoothing changes the decoded
         # scalar expectation, but removing it can destabilize value learning.
         label_smoothing_eps=0.1,
+        scalar_label_smoothing_mode='uniform',
         reward_label_smoothing_eps=None,
         value_label_smoothing_eps=None,
 
@@ -1098,6 +1099,7 @@ class UniZeroPolicy(MuZeroPolicy):
         """
         self._reward_label_smoothing_eps = scalar_smoothing_eps(self._cfg, 'reward')
         self._value_label_smoothing_eps = scalar_smoothing_eps(self._cfg, 'value')
+        self._scalar_label_smoothing_mode = self._cfg.get('scalar_label_smoothing_mode', 'uniform')
         if self._cfg.optim_type == 'SGD':
             # Configure SGD optimizer
             self._optimizer_world_model = torch.optim.SGD(
@@ -1376,10 +1378,12 @@ class UniZeroPolicy(MuZeroPolicy):
         target_reward_categorical = phi_transform(
             self.reward_support, transformed_target_reward,
             label_smoothing_eps=self._reward_label_smoothing_eps,
+            smoothing_mode=self._scalar_label_smoothing_mode,
         )
         target_value_categorical = phi_transform(
             self.value_support, transformed_target_value,
             label_smoothing_eps=self._value_label_smoothing_eps,
+            smoothing_mode=self._scalar_label_smoothing_mode,
         )
 
         # Prepare batch for GPT model

@@ -10,14 +10,15 @@ from lzero.mcts.buffer.game_buffer_unizero import UniZeroGameBuffer
 from lzero.mcts.buffer.game_segment import GameSegment
 
 
-@pytest.mark.parametrize('owned,stored,terminal,done,roots', [
-    (5, 10, False, False, 5),  # Real lookahead across a storage boundary.
-    (5, 6, False, False, 4),   # Only one future transition was delivered.
-    (5, 6, True, False, 5),    # The short successor ended the episode.
-    (5, 5, True, True, 5),     # Last action of a life/game is a real root.
-    (5, 5, False, True, 3),    # Time limit: the unknown continuation is censored.
+@pytest.mark.parametrize('owned,stored,terminal,done,roots,has_last_obs', [
+    (5, 10, False, False, 5, True),  # Real lookahead across a storage boundary.
+    (5, 6, False, False, 5, True),   # Only one future transition was delivered.
+    (5, 6, True, False, 5, True),    # The short successor ended the episode.
+    (5, 5, True, True, 5, True),     # Last action of a life/game is a real root.
+    (5, 5, False, True, 4, True),    # Time limit: the unknown continuation is censored.
+    (5, 5, False, True, 3, False),  # Missing last frame precludes its bootstrap.
 ])
-def test_sampled_roots_and_td_targets(monkeypatch, owned, stored, terminal, done, roots):
+def test_sampled_roots_and_td_targets(monkeypatch, owned, stored, terminal, done, roots, has_last_obs):
     cfg = EasyDict(dict(device='cpu', env_type='not_board_games', action_type='fixed_action_space',
         replay_buffer_size=100, batch_size=4, priority_prob_alpha=.6, priority_prob_beta=.4,
         use_priority=False, reanalyze_outdated=False, game_segment_length=20, num_unroll_steps=3,
@@ -31,6 +32,8 @@ def test_sampled_roots_and_td_targets(monkeypatch, owned, stored, terminal, done
     for t in range(stored):
         segment.append(0, np.array([t + 1.], dtype=np.float32), float(t + 1), np.ones(2), -1, t)
         segment.store_search_stats([1, 0], 0.)
+    if not has_last_obs:
+        segment.obs_segment.pop()
     segment.valid_transition_count = owned
     segment.replay_tail_terminal = terminal
     segment.game_segment_to_array()
@@ -49,11 +52,11 @@ def test_sampled_roots_and_td_targets(monkeypatch, owned, stored, terminal, done
         for offset in range(cfg.num_unroll_steps):
             t = start + offset
             assert bool(batch[3][r, offset]) == (t < roots)
-            assert bool(batch[9][r, offset]) == (t < owned)
+            assert bool(batch[9][r, offset]) == (t < min(owned, stored - int(not has_last_obs)))
             if t >= roots:
                 continue
             expected = sum(.5**k * (t+k+1) for k in range(2) if t+k < stored)
-            if t + 2 < stored:
+            if t + 2 < stored or (t + 2 == stored and not terminal and has_last_obs):
                 expected += .25 * (10 + t + 2)
             assert rewards[r,offset] == t + 1
             assert values[r,offset] == pytest.approx(expected)
