@@ -142,7 +142,7 @@ def main():
                     os.killpg(pid, signal.SIGKILL)
         except (FileNotFoundError, ProcessLookupError, PermissionError):
             continue
-    from resilient_core import latest_checkpoint
+    from zoo.atari.entry.mspacman.resilient_core import latest_checkpoint
     runtime = Path(__file__).resolve().parent
     stopping = False
     worker = None
@@ -184,7 +184,7 @@ def main():
         env = os.environ.copy()
         env.update(CUDA_VISIBLE_DEVICES=gpu['uuid'], CUDA_DEVICE_ORDER='PCI_BUS_ID', PYTHONUNBUFFERED='1',
                    OMP_NUM_THREADS='1', MKL_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', WANDB_MODE='disabled',
-                   PYTHONPATH=os.pathsep.join(filter(None, (str(job / 'source'), str(runtime), os.environ.get('PYTHONPATH')))),
+                   PYTHONPATH=os.pathsep.join(filter(None, (str(job / 'source'), os.environ.get('PYTHONPATH')))),
                    PYTORCH_CUDA_ALLOC_CONF='expandable_segments:True')
         command = [sys.executable, '-u', str(runtime / 'worker.py'), '--job', str(job), '--attempt', str(attempt)]
         if checkpoint:

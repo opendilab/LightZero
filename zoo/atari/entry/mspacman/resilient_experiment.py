@@ -6,8 +6,10 @@ import time
 
 import torch
 
+from zoo.atari.entry.mspacman.resilient_core import (
+    atomic_torch_save, checkpoint_payload, chunked_encode, wait_for_memory,
+)
 from zoo.atari.entry.mspacman.segment_experiment import SegmentExperiment, atomic_json
-from resilient_core import atomic_torch_save, checkpoint_payload, chunked_encode, wait_for_memory
 
 
 def install_policy_guards(policy):

@@ -46,5 +46,7 @@ jobs:
           python -m pytest -q tests/test_numpy_training_compatibility.py
           tests/test_gymnasium_migration.py
           lzero/mcts/tests/test_game_buffer_index_alignment.py
+          lzero/mcts/tests/test_unizero_replay_boundaries.py
+          lzero/mcts/tests/test_unizero_sibling_search.py
           lzero/worker/tests/test_muzero_evaluator.py
           zoo/minigrid/tests/test_minigrid_muzero_rnd.py

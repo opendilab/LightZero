@@ -22,8 +22,8 @@ def main():
     total = torch.cuda.get_device_properties(0).total_memory
     torch.cuda.set_per_process_memory_fraction(min(1., spec.get('memory_cap_gib', 20) * 1024**3 / total))
     from zoo.atari.entry.mspacman.segment_experiment import atomic_json
-    from resilient_core import atomic_torch_save, GPUResourcePressure
-    from resilient_experiment import ResilientExperiment
+    from zoo.atari.entry.mspacman.resilient_core import atomic_torch_save, GPUResourcePressure
+    from zoo.atari.entry.mspacman.resilient_experiment import ResilientExperiment
     import ding.worker.learner.learner_hook as hook
     hook.save_file = lambda path, data, *a, **kw: atomic_torch_save(path, data)
     requested = json.loads((args.job / 'recipe.json').read_text())
