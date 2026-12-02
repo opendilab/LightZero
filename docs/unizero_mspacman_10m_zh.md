@@ -21,7 +21,7 @@ python -m zoo.atari.config.atari_unizero_segment_config --env ALE/MsPacman-v5 --
 
 | 实验 | 相同预算下的观测 |
 |---|---|
-| MsPacman，seed 0 | 0.1M 至 0.5M 的五次六局均分依次为 955、1,385、1,423、1,598、2,038。0.5M 的 TD5 对照为 1,680，对照的转移头只读取采样片段内的历史 |
+| MsPacman，seed 0 | history TD5 在 0.5M、0.6M、0.7M 的六局均分为 2,038、1,875、2,392。转移头只读取采样片段内历史的 TD5 对照为 1,680、2,622、2,435；三次评估的窗口均分分别为 2,102 和 2,246 |
 | Pong，seed 0 | 同配方在 281,341 步达到六局均分 19，对照在约 0.28M 步为 5 |
 | 历史 MuZero MsPacman | 5.70M 步时三局均分 3,087。同期 UniZero 旧基线在 5.90M 步六局均分 1,540。MuZero 使用四帧灰度、1M 回放、0.25 replay ratio，搜索学到的递归状态直接接受策略和价值监督 |
 
@@ -31,7 +31,11 @@ python -m zoo.atari.config.atari_unizero_segment_config --env ALE/MsPacman-v5 --
 
 在约 500k 环境步，history TD5 与 MuZero 基线分别用了 23.84 和 9.40 小时。采集分别占约 4.99 和 5.78 小时，评估占 0.73 和 0.21 小时。其余时间包含回放采样、学习、保存和初始化。两者分别做了 49,730 和 124,001 次更新。
 
-显存充足时可选择实验组 `history_td5_fast`。它设置 `model.world_model_cfg.checkpoint_learner_context_heads=False`，保留上下文 Transformer 的前向激活供反向传播使用。搜索次数、训练目标、回放、batch 和数值精度沿用 history TD5。batch 256 的配对试验中，学习器峰值张量显存约由 9 GiB 增至 19 GiB。较小显存的设备可以使用默认的激活重计算。这里的计时依据为单次学习更新，长训总耗时受采集、评估及设备负载影响。
+显存充足时可选择 `history_td5_fast`。它设置 `model.world_model_cfg.checkpoint_learner_context_heads=False`，保留上下文 Transformer 的前向激活供反向传播使用。三个 batch 256 的确定性配对实验中，优化前后的模型、目标网络、优化器和 CUDA 随机数状态逐字节一致。第三个 batch 的单次更新中位数由 1.45 s 降至 1.04 s，峰值张量显存由 8.6 GiB 增至 18.5 GiB。
+
+从初评结束计时，到首次完成 200k 评估，普通版和保留激活版分别用时 9.30 h 和 7.91 h（含采集、学习、保存和评估，耗时减少 15%）。当次六局均分分别为 1,385 和 2,215。两次独立训练使用相同训练种子和配方，运行于不同 GPU，长期收益仍待 10M 曲线检验。
+
+要单独测量树搜索对大显存配方的影响，可配对运行 `history_td5_fast` 和 `history_td5_fast_siblings`。后者将兄弟动作预取宽度设为 3。两组均保留 25/50 次采集与评估访问，按相同环境步对齐六局原分，每组预算为 10M。每个实验的总耗时须独立于固定权重的树搜索耗时报告。
 
 Pong 支持按父节点合批预测多个动作，默认保留串行搜索。[并行选项、原理与复现方法](unizero_pong_parallel_search_zh.md)
 

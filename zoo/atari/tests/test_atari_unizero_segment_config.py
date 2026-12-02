@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from zoo.atari.config import (
@@ -10,6 +12,26 @@ from zoo.atari.config import (
 def _unizero_policy():
     from lzero.policy.unizero import UniZeroPolicy
     return UniZeroPolicy
+
+
+def test_mspacman_fast_search_pair_only_changes_sibling_width(tmp_path):
+    from zoo.atari.entry.mspacman.sweep import FAST_ARMS, prepare
+
+    prepare(tmp_path, 0, FAST_ARMS)
+    recipes = []
+    for arm in FAST_ARMS:
+        job = tmp_path / 'runs' / arm
+        recipe = json.loads((job / 'recipe.json').read_text())
+        assert recipe['main'].pop('exp_name') == str(job)
+        assert recipe['main']['env']['env_id'] == 'ALE/MsPacman-v5'
+        assert recipe['main']['policy']['model']['world_model_cfg']['checkpoint_learner_context_heads'] is False
+        assert json.loads((job / 'job.json').read_text())['budget'] == 10_000_000
+        recipes.append(recipe)
+
+    serial, parallel = recipes
+    assert serial['main']['policy'].pop('mcts_sibling_batch_size', 1) == 1
+    assert parallel['main']['policy'].pop('mcts_sibling_batch_size') == 3
+    assert parallel == serial
 
 
 def test_mspacman_defaults_to_history_td5():

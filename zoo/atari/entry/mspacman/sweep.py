@@ -11,7 +11,8 @@ from zoo.atari.config.atari_unizero_segment_config import build_config
 ARMS = {'control': (False, 5), 'history': (True, 5), 'td30': (False, 30), 'history_td30': (True, 30)}
 PONG_ARMS = ('pong_control', 'pong_history', 'pong_history_siblings')
 ADDITIONAL_ARMS = ('muzero_mspacman', *PONG_ARMS)
-LONG_RUN_ARMS = ('mspacman_history_local', 'qbert_history', 'history_td5_fast')
+FAST_ARMS = ('history_td5_fast', 'history_td5_fast_siblings')
+LONG_RUN_ARMS = ('mspacman_history_local', 'qbert_history', *FAST_ARMS)
 
 
 def write_once(path, value):
@@ -46,8 +47,10 @@ def prepare(root, seed, arms, smoke=False):
             cfg, create = unizero_recipe(env_id, seed, True, 5)
             if arm == 'mspacman_history_local':
                 cfg.policy.scalar_label_smoothing_mode = 'local'
-            elif arm == 'history_td5_fast':
+            elif arm in FAST_ARMS:
                 cfg.policy.model.world_model_cfg.checkpoint_learner_context_heads = False
+                if arm == 'history_td5_fast_siblings':
+                    cfg.policy.mcts_sibling_batch_size = 3
         elif pong:
             cfg, create = unizero_recipe('ALE/Pong-v5', seed, arm != 'pong_control', 5)
             if arm == 'pong_history_siblings':
