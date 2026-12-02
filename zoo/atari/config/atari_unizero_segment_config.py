@@ -20,6 +20,7 @@ def build_config(
         grad_clip_mode_override=None,
         run_name=None,
         mcts_sibling_batch_size=1,
+        mcts_leaf_batch_size=1,
 ):
     action_space_size = atari_env_action_space_map[env_id]
     is_pong = env_id in ('ALE/Pong-v5', 'PongNoFrameskip-v4')
@@ -137,6 +138,7 @@ def build_config(
                 num_simulations=num_simulations,
                 collect_num_simulations=collect_num_simulations,
                 mcts_sibling_batch_size=mcts_sibling_batch_size,
+                mcts_leaf_batch_size=mcts_leaf_batch_size,
                 eval_num_simulations=num_simulations,
                 eval_mcts_deterministic=True,
                 td_steps=5,
@@ -245,6 +247,8 @@ def build_config(
         )
         if mcts_sibling_batch_size > 1:
             run_name += f'_siblings{mcts_sibling_batch_size}'
+        if mcts_leaf_batch_size > 1:
+            run_name += f'_leaves{mcts_leaf_batch_size}'
     else:
         run_name = _safe_run_name(run_name)
     main_config.exp_name = (
@@ -261,6 +265,7 @@ def main(
         grad_clip_mode_override=None,
         run_name=None,
         mcts_sibling_batch_size=1,
+        mcts_leaf_batch_size=1,
 ):
     main_config, create_config, max_env_step = build_config(
         env_id,
@@ -270,6 +275,7 @@ def main(
         grad_clip_mode_override=grad_clip_mode_override,
         run_name=run_name,
         mcts_sibling_batch_size=mcts_sibling_batch_size,
+        mcts_leaf_batch_size=mcts_leaf_batch_size,
     )
 
     from lzero.entry import train_unizero_segment
@@ -289,6 +295,8 @@ def cli():
     parser.add_argument('--seed', type=int, default=0, help='Random seed.')
     parser.add_argument('--mcts-sibling-batch-size', type=int, default=1,
                         help='Maximum legal sibling predictions per parent. One keeps the legacy search.')
+    parser.add_argument('--mcts-leaf-batch-size', type=int, default=1,
+                        help='Maximum distinct leaves selected per root before inference and backup.')
     augmentation_group = parser.add_mutually_exclusive_group()
     augmentation_group.add_argument(
         '--use-augmentation', dest='use_augmentation', action='store_true',
@@ -322,6 +330,7 @@ def cli():
         grad_clip_mode_override=args.grad_clip_mode,
         run_name=args.run_name,
         mcts_sibling_batch_size=args.mcts_sibling_batch_size,
+        mcts_leaf_batch_size=args.mcts_leaf_batch_size,
     )
 
 

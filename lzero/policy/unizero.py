@@ -890,6 +890,8 @@ class UniZeroPolicy(MuZeroPolicy):
         num_simulations=50,
         # Predict up to this many legal siblings together. One preserves the serial backend.
         mcts_sibling_batch_size=1,
+        # Select up to this many distinct leaves per root before inference and backup.
+        mcts_leaf_batch_size=1,
         # (int) The number of simulations in MCTS for the collect phase.
         collect_num_simulations=25,
         # (int) The number of simulations in MCTS for the eval phase.

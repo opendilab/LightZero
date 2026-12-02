@@ -9,7 +9,8 @@ from zoo.atari.config.atari_muzero_segment_config import build_config as muzero_
 from zoo.atari.config.atari_unizero_segment_config import build_config
 
 ARMS = {'control': (False, 5), 'history': (True, 5), 'td30': (False, 30), 'history_td30': (True, 30)}
-PONG_ARMS = ('pong_control', 'pong_history', 'pong_history_siblings')
+PONG_LEAF_ARMS = {f'pong_history_leaves{width}': width for width in (2, 3, 4)}
+PONG_ARMS = ('pong_control', 'pong_history', 'pong_history_siblings', *PONG_LEAF_ARMS)
 ADDITIONAL_ARMS = ('muzero_mspacman', *PONG_ARMS)
 FAST_ARMS = ('history_td5_fast', 'history_td5_fast_siblings')
 LONG_RUN_ARMS = ('mspacman_history_local', 'qbert_history', *FAST_ARMS)
@@ -55,6 +56,8 @@ def prepare(root, seed, arms, smoke=False):
             cfg, create = unizero_recipe('ALE/Pong-v5', seed, arm != 'pong_control', 5)
             if arm == 'pong_history_siblings':
                 cfg.policy.mcts_sibling_batch_size = 3
+            elif arm in PONG_LEAF_ARMS:
+                cfg.policy.mcts_leaf_batch_size = PONG_LEAF_ARMS[arm]
         else:
             cfg, create = unizero_recipe('ALE/MsPacman-v5', seed, *ARMS[arm])
         budget = 400_000 if pong else 10_000_000

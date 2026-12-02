@@ -1,13 +1,17 @@
 # UniZero Pong 的树内并行搜索
 
-`policy.mcts_sibling_batch_size` 控制同一个父节点一次最多预测多少个合法动作。默认值 1 使用原 C++ 搜索和 KV 缓存。宽度 3 适用于单任务、离散动作、单观测 token、绝对位置编码的 history TD5 配方。重新编译 Cython 扩展后，从仓库根目录运行：
+两个并行选项都适用于单任务、离散动作、单观测 token 和绝对位置编码的 history TD5 配方。两项宽度默认均为 1，走原 C++ 搜索和 KV 缓存。每次只启用一项。重新编译 Cython 扩展后，从仓库根目录运行下列命令。
 
 ```bash
 python setup.py build_ext --inplace
 python -m zoo.atari.config.atari_unizero_config --env ALE/Pong-v5 --seed 0 --mcts-sibling-batch-size 3
+python -m zoo.atari.config.atari_unizero_config --env ALE/Pong-v5 --seed 0 --mcts-leaf-batch-size 2
 ```
 
-每棵树独立执行 PUCT。在选中的边缺少预测时，调度器也取该父节点下先验最高的其他未访问合法动作，把多棵树的请求按历史长度合批。每条边从同一父节点的真实或想象历史预测奖励、后继、策略和值。结果只在本次搜索内按「根、父节点、动作」缓存。PUCT 选中一条边才会扩展节点并回传一次；命中缓存的树可以立即继续，其他树也能推进。采集和评估仍分别提交 25 和 50 次访问。预取可能增加实际预测的边数，速度取决于同批推理的开销和命中率。[调度与模型调用](../lzero/mcts/tree_search/unizero_siblings.py) · [串并行对照测试](../lzero/mcts/tests/test_unizero_sibling_search.py)
+- **同父节点预测预取**由 `policy.mcts_sibling_batch_size` 控制。PUCT 选中的边缺少预测时，同批预测该父节点下先验最高的其他未访问合法动作。结果按「根、父节点、动作」缓存。每棵树仍逐次选边和回传，预取可能增加模型预测的边数。
+- **同树并发选叶**由 `policy.mcts_leaf_batch_size` 控制。每棵树先预订最多指定数量的不同叶子，用已完成访问加未完成访问计算 PUCT 的探索项。Q 和价值归一化使用已回传的结果。分支中的候选叶用完后回溯，本轮可用叶用完便推理并提交当前批次。每个选中叶在推理成功后扩展并回传一次。现阶段支持单玩家环境，访问分布可能随批宽改变。[C++ 选叶与回传](../lzero/mcts/ctree/ctree_muzero/lib/cnode.cpp)
+
+两种方式都按历史长度合并不同树的请求，预测奖励、后继、策略和值。采集和评估分别提交 25 和 50 次访问。[调度与模型调用](../lzero/mcts/tree_search/unizero_siblings.py) · [串并行对照测试](../lzero/mcts/tests/test_unizero_sibling_search.py)
 
 20-token 上下文饱和时，父节点保留 17 个 token；拼入动作后预测奖励和后继，拼入预测后继后用 19 个 token 计算策略和值，随后裁回 17 个。批次宽度和兄弟动作均不改变这个窗口。[世界模型](../lzero/model/unizero_world_models/world_model.py)
 
@@ -18,7 +22,7 @@ LightZero 社区曾讨论 GPU 适合加速树搜索的哪些部分，并引用�
 | 工作 | 对这里的启示 |
 |---|---|
 | Mctx 对独立根做 `vmap`，依次推进每次模拟 | 现有 UniZero 也已经跨根合批。Pong 只有六个评估根，批量还能来自同一棵树的多个动作。[Mctx 搜索代码](https://github.com/google-deepmind/mctx/blob/main/mctx/_src/search.py) |
-| WU-UCT 记录尚未完成的访问；Batch MCTS 比较了 virtual mean 等选叶方法 | 同批选出多个叶子会改变后续 PUCT 所见的统计量。Pong 的访问预算很小，选用预测预取以保留逐次回传。[WU-UCT](https://arxiv.org/abs/1810.11755) · [并行误差分析](https://arxiv.org/abs/2006.08785) · [Batch MCTS](https://arxiv.org/abs/2104.04278) |
+| WU-UCT 记录尚未完成的访问，Batch MCTS 比较了 virtual mean 等选叶方法 | 本实现将 WU-UCT 的未完成访问计数映射到 PUCT 的探索项，并用 UniZero 推理估值。同批选叶会改变访问分布，因此单独评估回报。[WU-UCT](https://arxiv.org/abs/1810.11755) · [开源实现](https://github.com/liuanji/WU-UCT) · [并行误差分析](https://arxiv.org/abs/2006.08785) · [Batch MCTS](https://arxiv.org/abs/2104.04278) |
 | Lc0 的经典搜索用空余批容量预取网络结果，开发者也公开比较过批大小与碰撞对棋力的影响 | 可以把预测缓存与树统计分开。对于 UniZero，同一 latent 经不同历史到达时可能产生不同预测，缓存必须按树边区分。[Lc0 实现](https://github.com/LeelaChessZero/lc0/blob/master/src/search/classic/search.cc) · [对局测试](https://lczero.org/dev/wiki/batchsize---node-collisions-testing/) |
 | 自适应 DNN-MCTS 比较 CPU 树并行和 CPU/GPU 之间的批大小；MCTS-NC 将选择、扩展、模拟、回传都搬上 GPU | 前者说明需要在目标硬件上测整次搜索，后者在 Connect4、Gomoku 上使用廉价模拟。这里保留现有 C++ 树，优先合批 Transformer 推理。[自适应并行](https://arxiv.org/abs/2310.05313) · [MCTS-NC 论文](https://doi.org/10.1016/j.softx.2025.102139) · [开源实现](https://github.com/pklesk/mcts_numba_cuda) |
 | 2026 年的 Particle MCTS 将策略改进分解为适合 GPU 的并行粒子计算 | 它提供另一种扩展搜索预算的方法，也改变了搜索策略，需要单独验证训练目标和回报。[Particle MCTS](https://arxiv.org/abs/2605.08982) |
@@ -36,26 +40,34 @@ LightZero 社区曾讨论 GPU 适合加速树搜索的哪些部分，并引用�
 
 另取六个独立种子（912031–912036），在另一张卡上对同一断点运行 50 次访问。两种模式的逐局回报均为 **19、19、17、20、20、19**，六局长度逐一相同，每局 1,843–2,058 个决策，均在上限前结束。跳过热身的 24 个决策后，搜索耗时从 **1,051.52 s 降至 283.96 s（3.70×）**。四局的全部动作哈希一致，另两局存在动作差异。批量推理的浮点差异可影响近似平分的选边。采集时，C++ 遍历按时钟初始化平局选择的随机数；即使训练 seed 相同，串并行也可能采到不同轨迹。
 
-若要复现按决策步对齐的学习曲线，分别启动带断点恢复的 `pong_history` 与 `pong_history_siblings`，两者都每 20k 决策评估六局，评估关闭按命终止，每局最多 12,000 个决策。达到上限时以当时原分计入均值，平局附近的截断分可能来自长时间相持。新日志的 `episode_decisions` 和 `time_limit_truncated` 逐局记录长度和截断标志。六局均分达到 19 或训练达到 400k 决策时停止。
+复现学习曲线可使用以下带断点恢复的实验。三组都每 20k 决策评估六局，评估关闭按命终止，每局最多 12,000 个决策。达到上限时以当时原分计入均值，平局附近的截断分可能来自长时间相持。新日志的 `episode_decisions` 和 `time_limit_truncated` 逐局记录长度和截断标志。六局均分达到 19 或训练达到 400k 决策时停止。
 
-分别在两个终端启动，每组使用一张 GPU。
+分别在三个终端启动，每组使用一张 GPU。并发选叶也可用 `pong_history_leaves3` 或 `pong_history_leaves4`。
 
 ```bash
 bash zoo/atari/entry/mspacman/launch.sh data_runs/pong pong_history 0
 bash zoo/atari/entry/mspacman/launch.sh data_runs/pong pong_history_siblings 0
+bash zoo/atari/entry/mspacman/launch.sh data_runs/pong pong_history_leaves2 0
 ```
 
 从零训练的首个 60k 窗口（seed 0）内，宽度 1 在 20k、40k、60k 的六局均分为 −16.50、−14.17、−0.83，宽度 3 为 −19.33、−0.33、+0.17。窗口均分分别为 −10.50 和 −6.50。宽度 3 的 60k 评估中六局都达到 12,000 步上限，宽度 1 有一局达到上限。判断学习进度还需比较后续高分里程碑和独立种子评估。
 
 ## 复现比较
 
-用同一份 `total_config.py`、同一训练断点和种子，在同一卡上分别取宽度 1、3。下例测量 68 批中的后 64 批；去掉 `--max-batches` 可跑完按训练配置定义的六局评估，逐局检查 `time_limit_truncated` 可识别达到时间上限的回报。计时边界覆盖 C++ 选边、神经网络、数据传输和回传；逐局动作哈希便于检验两种模式在相同环境种子上是否产生相同轨迹。真实学习曲线需从零训练，按决策步比较六局原分。
+用同一份 `total_config.py`、同一训练断点和种子，在同一卡上计时 68 批中的后 64 批。先记录串行策略实际应用到 ALE 的动作，再让各模式对相同观测与动作历史做完整搜索。计时覆盖选边、推理、传输和回传。以自由动作完成六局时，去掉 `--max-batches`、`--record-actions` 和 `--replay-actions`，使用不同种子并逐局检查原分和截断标志。真实学习曲线从零训练，按决策步比较六局原分。
 
 ```bash
-for width in 1 3; do
+for visits in 25 50; do
     python -m zoo.atari.entry.benchmark_unizero_search \
         --config "$RUN/total_config.py" --checkpoint "$CHECKPOINT" \
-        --width "$width" --simulations 50 --seed 733001 --max-batches 68 \
-        --output "pong-search-$width.json"
+        --simulations "$visits" --seed 733001 --max-batches 68 --record-actions \
+        --output "pong-serial-$visits.json"
+    for mode in '--width 3' '--leaf-width 2' '--leaf-width 3' '--leaf-width 4'; do
+        read -r option width <<< "$mode"
+        python -m zoo.atari.entry.benchmark_unizero_search \
+            --config "$RUN/total_config.py" --checkpoint "$CHECKPOINT" "$option" "$width" \
+            --simulations "$visits" --seed 733001 --max-batches 68 \
+            --replay-actions "pong-serial-$visits.json" --output "pong${option}-$width-$visits.json"
+    done
 done
 ```

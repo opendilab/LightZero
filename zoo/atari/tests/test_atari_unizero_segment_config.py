@@ -133,6 +133,22 @@ def test_mspacman_legacy_alias_uses_the_same_training_recipe():
     assert canonical.policy == legacy.policy
 
 
+def test_public_pong_entry_exposes_concurrent_leaf_search(monkeypatch):
+    import sys
+    import lzero.entry
+
+    captured = {}
+    monkeypatch.setattr(lzero.entry, 'train_unizero_segment',
+                        lambda configs, **kwargs: captured.update(config=configs[0]))
+    monkeypatch.setattr(sys, 'argv', ['atari_unizero_config', '--env', 'ALE/Pong-v5', '--mcts-leaf-batch-size', '3'])
+    atari_unizero_config.cli()
+    config = captured['config']
+    assert config.policy.mcts_leaf_batch_size == 3
+    assert config.policy.mcts_sibling_batch_size == 1
+    assert (config.policy.collect_num_simulations, config.policy.eval_num_simulations) == (25, 50)
+    assert config.exp_name.endswith('_leaves3')
+
+
 @pytest.mark.parametrize('env_id', [
     'ALE/Pong-v5', 'PongNoFrameskip-v4', 'ALE/MsPacman-v5', 'MsPacmanNoFrameskip-v4',
 ])

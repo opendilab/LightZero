@@ -2174,9 +2174,9 @@ class WorldModel(
 
     def mcts_root_token_contexts(self, roots):
         """Retrieve the retained search prefix for each compact root in this batch."""
-        self._validate_open_loop_support('MCTS sibling inference')
+        self._validate_open_loop_support('Batched MCTS edge inference')
         if not self.mcts_cache_by_node or self.transformer.use_register_token:
-            raise ValueError('MCTS sibling inference requires node-keyed histories without register tokens')
+            raise ValueError('Batched MCTS edge inference requires node-keyed histories without register tokens')
         contexts = []
         env_ids = self.current_infer_env_ids
         for root, latent in enumerate(roots):

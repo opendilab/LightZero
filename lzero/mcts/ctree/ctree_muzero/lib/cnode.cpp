@@ -5,6 +5,9 @@
 #include <algorithm>
 #include <map>
 #include <cassert>
+#include <stdexcept>
+#include <unordered_map>
+#include <utility>
 
 #ifdef _WIN32
 #include "..\..\common_lib\utils.cpp"
@@ -570,7 +573,15 @@ namespace tree
         }
     }
 
-    int cselect_child(CNode *root, tools::CMinMaxStats &min_max_stats, int pb_c_base, float pb_c_init, float discount_factor, float mean_q, int players, bool deterministic)
+    struct PendingVisits {
+        int count = 0;
+        bool exhausted = false;
+    };
+    using Reservations = std::unordered_map<const CNode*, PendingVisits>;
+
+    static int select_child(CNode *root, tools::CMinMaxStats &min_max_stats, int pb_c_base, float pb_c_init,
+                            float discount_factor, float mean_q, int players, bool deterministic,
+                            const Reservations *pending)
     {
         /*
         Overview:
@@ -589,11 +600,26 @@ namespace tree
         float max_score = FLOAT_MIN;
         const float epsilon = 0.000001;
         std::vector<int> max_index_lst;
+        int total_visits = root->visit_count - 1;
+        if (pending) {
+            const auto parent = pending->find(root);
+            if (parent != pending->end())
+                total_visits += parent->second.count;
+        }
         for (auto a : root->legal_actions)
         {
-
             CNode *child = root->get_child(a);
-            float temp_score = cucb_score(child, min_max_stats, mean_q, root->visit_count - 1, pb_c_base, pb_c_init, discount_factor, players);
+            int pending_visits = 0;
+            if (pending) {
+                const auto reservation = pending->find(child);
+                if (reservation != pending->end()) {
+                    if (reservation->second.exhausted)
+                        continue;
+                    pending_visits = reservation->second.count;
+                }
+            }
+            float temp_score = cucb_score(child, min_max_stats, mean_q, total_visits, pb_c_base, pb_c_init,
+                                          discount_factor, players, pending_visits);
 
             if (max_score < temp_score)
             {
@@ -608,12 +634,112 @@ namespace tree
             }
         }
 
-        int action = 0;
-        if (max_index_lst.size() > 0)
-        {
-            action = deterministic ? max_index_lst.front() : max_index_lst[rand() % max_index_lst.size()];
+        if (max_index_lst.empty())
+            return -1;
+        return deterministic ? max_index_lst.front() : max_index_lst[rand() % max_index_lst.size()];
+    }
+
+    int cselect_child(CNode *root, tools::CMinMaxStats &min_max_stats, int pb_c_base, float pb_c_init,
+                      float discount_factor, float mean_q, int players, bool deterministic)
+    {
+        const int action = select_child(root, min_max_stats, pb_c_base, pb_c_init, discount_factor,
+                                        mean_q, players, deterministic, nullptr);
+        return action < 0 ? 0 : action;
+    }
+
+    static int reserve_leaf(CNode &root, tools::CMinMaxStats &stats, int pb_c_base, float pb_c_init,
+                            float discount_factor, bool deterministic, Reservations &pending, std::vector<int> &path)
+    {
+        struct Frame {
+            CNode *node;
+            float mean_q;
+        };
+        std::vector<Frame> stack{{&root, root.compute_mean_q(true, 0.0, discount_factor)}};
+        while (!stack.empty()) {
+            const Frame frame = stack.back();
+            const int action = select_child(frame.node, stats, pb_c_base, pb_c_init, discount_factor,
+                                            frame.mean_q, 1, deterministic, &pending);
+            if (action < 0) {
+                pending[frame.node].exhausted = true;
+                stack.pop_back();
+                if (!path.empty())
+                    path.pop_back();
+                continue;
+            }
+            auto *child = frame.node->get_child(action);
+            path.push_back(action);
+            if (!child->expanded()) {
+                for (const auto &ancestor : stack)
+                    ++pending[ancestor.node].count;
+                auto &leaf = pending[child];
+                ++leaf.count;
+                leaf.exhausted = true;
+                return frame.node->current_latent_state_index;
+            }
+            stack.push_back({child, child->compute_mean_q(false, frame.mean_q, discount_factor)});
         }
-        return action;
+        return -1;
+    }
+
+    void CLeafBatch::select(CRoots *roots, tools::CMinMaxStatsList *stats, const std::vector<int> &limits,
+                            int pb_c_base, float pb_c_init, float discount_factor, bool deterministic)
+    {
+        if (!deterministic)
+            get_time_and_set_rand_seed();
+        for (size_t row = 0; row < limits.size(); ++row) {
+            if (limits[row] == 0)
+                continue;
+            auto &root = roots->roots.at(row);
+            if (!root.expanded() || root.visit_count <= 0 || root.to_play != -1)
+                throw std::invalid_argument("Batched leaf search requires a prepared single-player root");
+            // Predictions in this batch have not been seen by selection. Only the
+            // exploration bonus accounts for these local reservations.
+            Reservations pending;
+            for (int leaf = 0; leaf < limits[row]; ++leaf) {
+                std::vector<int> path;
+                const int parent = reserve_leaf(root, stats->stats_lst.at(row), pb_c_base, pb_c_init,
+                                                discount_factor, deterministic, pending, path);
+                if (parent < 0)
+                    break;
+                parent_indices.push_back(parent);
+                root_indices.push_back(static_cast<int>(row));
+                actions.push_back(path.back());
+                depths.push_back(static_cast<int>(path.size()));
+                paths.push_back(std::move(path));
+            }
+        }
+    }
+
+    void CLeafBatch::commit(CRoots *roots, tools::CMinMaxStatsList *stats, float discount_factor,
+                            const std::vector<int> &indices, const std::vector<float> &rewards,
+                            const std::vector<float> &values, const std::vector<std::vector<float>> &policies)
+    {
+        const size_t size = paths.size();
+        if (indices.size() != size || rewards.size() != size || values.size() != size || policies.size() != size)
+            throw std::invalid_argument("Leaf batch requires one prediction per selected leaf");
+        std::vector<std::vector<CNode*>> selected;
+        selected.reserve(size);
+        for (size_t i = 0; i < size; ++i) {
+            auto *node = &roots->roots.at(root_indices[i]);
+            selected.emplace_back(1, node);
+            for (int action : paths[i]) {
+                node = &node->children.at(action);
+                selected.back().push_back(node);
+            }
+            if (node->expanded() || policies[i].empty() ||
+                std::any_of(node->legal_actions.begin(), node->legal_actions.end(), [&](int action) {
+                    return action < 0 || static_cast<size_t>(action) >= policies[i].size();
+                }))
+                throw std::invalid_argument("Leaf batch requires fresh leaves and nonempty policies");
+        }
+        for (size_t i = 0; i < size; ++i) {
+            const int root = root_indices[i];
+            auto &path = selected[i];
+            for (size_t depth = 0; depth < paths[i].size(); ++depth)
+                path[depth]->best_action = paths[i][depth];
+            path.back()->expand(-1, indices[i], root, rewards[i], policies[i]);
+            cbackpropagate(path, stats->stats_lst[root], -1, values[i], discount_factor);
+        }
     }
 
     int cselect_root_child(CNode *root, tools::CMinMaxStats &min_max_stats, int pb_c_base, float pb_c_init, float discount_factor, float mean_q, int players, int true_action, float reuse_value)
@@ -673,7 +799,7 @@ namespace tree
         return action;
     }
 
-    float cucb_score(CNode *child, tools::CMinMaxStats &min_max_stats, float parent_mean_q, float total_children_visit_counts, float pb_c_base, float pb_c_init, float discount_factor, int players)
+    float cucb_score(CNode *child, tools::CMinMaxStats &min_max_stats, float parent_mean_q, float total_children_visit_counts, float pb_c_base, float pb_c_init, float discount_factor, int players, int pending_visits)
     {
         /*
         Overview:
@@ -692,7 +818,7 @@ namespace tree
         */
         float pb_c = 0.0, prior_score = 0.0, value_score = 0.0;
         pb_c = log((total_children_visit_counts + pb_c_base + 1) / pb_c_base) + pb_c_init;
-        pb_c *= (sqrt(total_children_visit_counts) / (child->visit_count + 1));
+        pb_c *= (sqrt(total_children_visit_counts) / (child->visit_count + pending_visits + 1));
 
         prior_score = pb_c * child->prior;
         if (child->visit_count == 0)

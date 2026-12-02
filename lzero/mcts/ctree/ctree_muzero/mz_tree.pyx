@@ -63,6 +63,35 @@ cdef class Roots:
     def num(self):
         return self.root_num
 
+cdef class LeafBatch:
+    """Select a round of distinct leaves, then commit their completed predictions."""
+    cdef CLeafBatch batch
+    cdef Roots roots
+    cdef MinMaxStatsList stats
+    cdef float discount
+    cdef bint committed
+
+    def __init__(self, Roots roots, MinMaxStatsList stats, vector[int] limits,
+                 int pb_c_base, float pb_c_init, float discount, bint deterministic):
+        if self.roots is not None:
+            raise RuntimeError("A leaf batch can only be initialized once")
+        if (limits.size() != roots.roots[0].roots.size() or roots.root_num != stats.cmin_max_stats_lst.num
+                or any(limit < 0 for limit in limits)):
+            raise ValueError("Leaf batch limits must match the prepared roots")
+        self.roots = roots
+        self.stats = stats
+        self.discount = discount
+        self.batch.select(roots.roots, stats.cmin_max_stats_lst, limits, pb_c_base, pb_c_init, discount, deterministic)
+
+    def requests(self):
+        return self.batch.parent_indices, self.batch.root_indices, self.batch.actions, self.batch.depths
+
+    def commit(self, vector[int] indices, vector[float] rewards, vector[float] values, vector[vector[float]] policies):
+        if self.committed:
+            raise RuntimeError("Leaf batch was already committed")
+        self.batch.commit(self.roots.roots, self.stats.cmin_max_stats_lst, self.discount, indices, rewards, values, policies)
+        self.committed = True
+
 cdef class Node:
     cdef CNode cnode
 

@@ -43,6 +43,7 @@ class UniZeroMCTSCtree(object):
         # Keep collection tie-breaking stochastic; policy eval overrides this to True.
         deterministic=False,
         mcts_sibling_batch_size=1,
+        mcts_leaf_batch_size=1,
     )
 
     @classmethod
@@ -61,9 +62,14 @@ class UniZeroMCTSCtree(object):
         default_config = self.default_config()
         default_config.update(cfg)
         self._cfg = default_config
-        width = self._cfg.mcts_sibling_batch_size
-        if isinstance(width, bool) or not isinstance(width, int) or width < 1:
-            raise ValueError('mcts_sibling_batch_size must be a positive integer')
+        for option in ('mcts_sibling_batch_size', 'mcts_leaf_batch_size'):
+            width = self._cfg[option]
+            if isinstance(width, bool) or not isinstance(width, int) or width < 1:
+                raise ValueError(f'{option} must be a positive integer')
+        self._batch_leaves = self._cfg.mcts_leaf_batch_size > 1
+        self._prefetch_siblings = self._cfg.mcts_sibling_batch_size > 1
+        if self._batch_leaves and self._prefetch_siblings:
+            raise ValueError('Choose either mcts_leaf_batch_size or mcts_sibling_batch_size above 1')
         self.value_support = DiscreteSupport(*self._cfg.model.value_support_range, self._cfg.device)
         self.reward_support = DiscreteSupport(*self._cfg.model.reward_support_range, self._cfg.device)
         self.value_inverse_scalar_transform_handle = InverseScalarTransform(self.value_support, self._cfg.model.categorical_distribution)
@@ -107,17 +113,27 @@ class UniZeroMCTSCtree(object):
             if node_cache:
                 model.world_model.begin_mcts_search()
 
-            if self._cfg.mcts_sibling_batch_size > 1:
+            if self._prefetch_siblings or self._batch_leaves:
                 if task_id is not None:
-                    raise ValueError('MCTS sibling inference requires single-task UniZero')
-                siblings = SiblingInference(model.world_model, latent_state_roots,
-                                            self.reward_inverse_scalar_transform_handle,
-                                            self.value_inverse_scalar_transform_handle)
-                children, self.last_search_depth_mean = siblings.search(roots, self._cfg, to_play_batch)
-                self.last_sibling_search_stats = dict(
-                    visits=roots.num * self._cfg.num_simulations, prefetch_hits=siblings.prefetch_hits,
-                    inference_batches=siblings.batches, edges_evaluated=siblings.edges_evaluated,
+                    raise ValueError('Batched edge inference requires single-task UniZero')
+                if self._batch_leaves and any(player != -1 for player in to_play_batch):
+                    raise ValueError('Batched leaf search requires single-player UniZero')
+                inference = SiblingInference(
+                    model.world_model, latent_state_roots, self.reward_inverse_scalar_transform_handle,
+                    self.value_inverse_scalar_transform_handle
                 )
+                if self._batch_leaves:
+                    children, self.last_search_depth_mean = inference.search_leaves(roots, self._cfg)
+                else:
+                    children, self.last_search_depth_mean = inference.search(roots, self._cfg, to_play_batch)
+                self.last_search_batch_stats = dict(
+                    visits=roots.num * self._cfg.num_simulations, prefetch_hits=inference.prefetch_hits,
+                    inference_batches=inference.batches, edges_evaluated=inference.edges_evaluated,
+                    selection_rounds=inference.selection_rounds,
+                    **{f'inference_batches_of_{size}': count for size, count in inference.inference_batch_sizes.items()},
+                )
+                if self._prefetch_siblings:
+                    self.last_sibling_search_stats = self.last_search_batch_stats
                 return children
 
             # Store the latent state of each possible action at the MCTS root for each environment.
