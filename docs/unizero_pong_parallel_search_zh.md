@@ -5,7 +5,7 @@
 ```bash
 python setup.py build_ext --inplace
 python -m zoo.atari.config.atari_unizero_config --env ALE/Pong-v5 --seed 0 --mcts-sibling-batch-size 3
-python -m zoo.atari.config.atari_unizero_config --env ALE/Pong-v5 --seed 0 --mcts-leaf-batch-size 2
+python -m zoo.atari.config.atari_unizero_config --env ALE/Pong-v5 --seed 0 --mcts-leaf-batch-size 4
 ```
 
 - **同父节点预测预取**由 `policy.mcts_sibling_batch_size` 控制。PUCT 选中的边缺少预测时，同批预测该父节点下先验最高的其他未访问合法动作。结果按「根、父节点、动作」缓存。每棵树仍逐次选边和回传，预取可能增加模型预测的边数。
@@ -52,18 +52,20 @@ LightZero 社区曾讨论 GPU 适合加速树搜索的哪些部分，并引用�
 | 并发选叶宽度 3 | 2.18 s · **4.71×** | 4.30 s · **4.99×** |
 | 并发选叶宽度 4 | 1.77 s · **5.79×** | 3.39 s · **6.33×** |
 
-与串行配对时，预取宽度 3 在两档预算的首选动作均为 384/384 相同，根访问分布均为 382/384 相同。并发宽度 4 的首选动作分别有 333/384 和 362/384 相同。整局回报和从零训练结果用于检验这种选边差异的影响。
+与串行配对时，预取宽度 3 在两档预算的首选动作均为 384/384 相同，根访问分布均为 382/384 相同。并发宽度 4 的首选动作分别有 333/384 和 362/384 相同。
+
+用相同权重在种子 912031–912036 上自由对局，串行得分为 19、19、17、20、20、19，并发宽度 4 为 17、17、18、18、19、20。六局均分为 **19.00 / 18.17**，没有触及时间上限。并发组打了更多决策，按每决策计，搜索耗时由 **77.05 ms 降到 16.60 ms（4.64×）**。宽度 4 通过固定权重筛选，进入从零训练对照。
 
 ### 学习曲线
 
 复现学习曲线可使用以下带断点恢复的实验。三组都每 20k 决策评估六局，评估关闭按命终止，每局最多 12,000 个决策。达到上限时以当时原分计入均值，平局附近的截断分可能来自长时间相持。新日志的 `episode_decisions` 和 `time_limit_truncated` 逐局记录长度和截断标志。六局均分达到 19 或训练达到 400k 决策时停止。
 
-分别在三个终端启动，每组使用一张 GPU。并发选叶也可用 `pong_history_leaves3` 或 `pong_history_leaves4`。
+分别在三个终端启动，每组使用一张 GPU。并发选叶也可用 `pong_history_leaves2` 或 `pong_history_leaves3`。
 
 ```bash
 bash zoo/atari/entry/mspacman/launch.sh data_runs/pong pong_history 0
 bash zoo/atari/entry/mspacman/launch.sh data_runs/pong pong_history_siblings 0
-bash zoo/atari/entry/mspacman/launch.sh data_runs/pong pong_history_leaves2 0
+bash zoo/atari/entry/mspacman/launch.sh data_runs/pong pong_history_leaves4 0
 ```
 
 从零训练的首个 60k 窗口（seed 0）内，宽度 1 在 20k、40k、60k 的六局均分为 −16.50、−14.17、−0.83，宽度 3 为 −19.33、−0.33、+0.17。窗口均分分别为 −10.50 和 −6.50。宽度 3 的 60k 评估中六局都达到 12,000 步上限，宽度 1 有一局达到上限。判断学习进度还需比较后续高分里程碑和独立种子评估。
