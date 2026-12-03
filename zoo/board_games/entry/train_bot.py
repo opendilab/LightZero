@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 from typing import Any, Optional
@@ -34,7 +35,9 @@ def _parser(algorithms, default_difficulty: Optional[str], parents) -> argparse.
     parser.add_argument('--evaluator-env-num', type=int, default=None)
     parser.add_argument('--eval-episodes', type=int, default=None)
     parser.add_argument('--n-episode', type=int, default=None)
-    parser.add_argument('--update-per-collect', type=int, default=None)
+    updates = parser.add_mutually_exclusive_group()
+    updates.add_argument('--update-per-collect', type=int, default=None)
+    updates.add_argument('--replay-ratio', type=float, help='learner updates per collected transition')
     parser.add_argument('--batch-size', type=int, default=None)
     parser.add_argument('--game-segment-length', type=int, default=None)
     parser.add_argument('--learning-rate', type=float, default=None)
@@ -74,6 +77,10 @@ def main(game: str, default_difficulty: Optional[str] = None, *, parents=()) -> 
         parser.error('simulations, n-episode and evaluation interval must be positive')
     if args.keep_checkpoints is not None and args.keep_checkpoints < 0:
         parser.error('--keep-checkpoints must be non-negative')
+    if args.replay_ratio is not None and (
+        args.algo == 'alphazero' or not math.isfinite(args.replay_ratio) or args.replay_ratio <= 0
+    ):
+        parser.error('--replay-ratio must be positive and finite and applies to MuZero and UniZero')
     config, create_config = load_game_config(game, args.algo)
 
     _set_if_not_none(config.env, 'bot_difficulty', args.bot_difficulty)
@@ -86,6 +93,9 @@ def main(game: str, default_difficulty: Optional[str] = None, *, parents=()) -> 
     _set_if_not_none(config.env, 'stop_value', args.stop_value)
     _set_if_not_none(config.env, 'max_episode_steps', args.max_episode_steps)
     _set_if_not_none(config.policy, 'update_per_collect', args.update_per_collect)
+    if args.replay_ratio is not None:
+        config.policy.update_per_collect = None
+        config.policy.replay_ratio = args.replay_ratio
     _set_if_not_none(config.policy, 'batch_size', args.batch_size)
     _set_if_not_none(config.policy, 'game_segment_length', args.game_segment_length)
     _set_if_not_none(config.policy, 'learning_rate', args.learning_rate)

@@ -29,6 +29,8 @@ python -m zoo.board_games.go.entry.evaluate_bot unizero /path/to/checkpoint.pth.
 
 Either algorithm accepts either size. The evaluator uses the same board size as training and reports wins, draws, losses, and mean return. Add `--smoke-test` to the training command for a CPU startup and learner update check.
 
+Use `--replay-ratio 0.04` to scale learner updates with the number of collected decisions when game lengths vary. This option replaces `--update-per-collect` for that run.
+
 ## Play in the browser
 
 ```bash
