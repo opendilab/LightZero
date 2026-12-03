@@ -75,7 +75,7 @@ def train_muzero(
     evaluator_env = create_env_manager(cfg.env.manager, [partial(env_fn, cfg=c) for c in evaluator_env_cfg])
 
     collector_env.seed(cfg.seed)
-    evaluator_env.seed(cfg.seed, dynamic_seed=False)
+    evaluator_env.seed(cfg.policy.get('evaluation_seed', cfg.seed), dynamic_seed=False)
     set_pkg_seed(cfg.seed, use_cuda=cfg.policy.cuda)
 
     if cfg.policy.eval_offline:

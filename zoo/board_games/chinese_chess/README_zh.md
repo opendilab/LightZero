@@ -2,11 +2,11 @@
 
 [English](README.md)
 
-本目录提供一个不依赖第三方象棋库的中国象棋环境，以及可直接运行的 AlphaZero、MuZero 训练和终端对战入口。规则核心、动作编码和环境都属于 LightZero 代码的一部分，适合用于算法实验、规则回归和 checkpoint 评估。
+LightZero 内置中国象棋规则、动作编码和可调难度的 Bot，并提供 AlphaZero、MuZero、UniZero 训练、checkpoint 评估和网页对弈入口。
 
 ## 快速开始
 
-在 LightZero 项目根目录执行以下命令。默认配置使用内置随机 bot、CTree 搜索、CUDA（如可用）和 200 万环境步；训练输出目录由 `exp_name` 决定。
+在 LightZero 项目根目录执行以下命令。MuZero 和 UniZero 预设使用 CTree 搜索，对初级 Bot 训练。AlphaZero 预设使用随机 Bot。
 
 ```bash
 # AlphaZero
@@ -14,24 +14,52 @@ python -m zoo.board_games.chinese_chess.config.chinese_chess_alphazero_bot_mode_
 
 # MuZero
 python -m zoo.board_games.chinese_chess.config.chinese_chess_muzero_bot_mode_config
+
+# UniZero
+python -m zoo.board_games.chinese_chess.config.chinese_chess_unizero_bot_mode_config
 ```
 
-更适合本地实验或 rjob 的统一入口如下：
+统一入口支持设置对手难度、种子和训练预算。
 
 ```bash
-python -m zoo.board_games.chinese_chess.entry.train_random_bot alphazero \
-    --max-env-step 2000000 --num-simulations 50
-python -m zoo.board_games.chinese_chess.entry.train_random_bot muzero \
-    --max-env-step 2000000 --num-simulations 50
+python -m zoo.board_games.chinese_chess.entry.train_bot muzero \
+    --bot-difficulty easy --max-env-step 2000000 --eval-episodes 24
+python -m zoo.board_games.chinese_chess.entry.train_bot unizero \
+    --bot-difficulty easy --max-env-step 500000 --eval-interval-envsteps 20000 --eval-episodes 24
 ```
 
-常用覆盖参数包括 `--seed`、`--exp-name`、`--collector-env-num`、`--evaluator-env-num`、`--n-episode`、`--update-per-collect`、`--batch-size`、`--eval-freq`、`--num-res-blocks`、`--num-channels`、`--max-episode-steps`、`--stop-value` 和 `--cpu`。完整列表：
+使用 `--smoke-test` 在 CPU 上验证采样、学习更新与保存。用 `--eval-seed` 配置独立的评估种子。UniZero 可以通过 `--checkpoint` 恢复 learner checkpoint 中的模型和步数，续训时保留原模型结构参数。
 
 ```bash
-python -m zoo.board_games.chinese_chess.entry.train_random_bot --help
+python -m zoo.board_games.chinese_chess.entry.train_bot --help
 ```
 
-注意：如果训练时修改了 `--num-res-blocks` 或 `--num-channels`，加载 checkpoint 进行评估或终端对战时必须传入相同值。
+### Bot 难度
+
+通过环境选项 `bot_difficulty` 或训练参数 `--bot-difficulty` 选择档位。
+
+| 难度 | 走棋方式 |
+| --- | --- |
+| `random`（随机） | 在合法着法中均匀抽样 |
+| `easy`（初级） | 65% 的回合随机走棋，其余回合用一步搜索比较子力和位置 |
+| `medium`（中级） | 迭代加深 Alpha–Beta 搜索，上限两步、600 个节点 |
+| `hard`（高级） | 迭代加深 Alpha–Beta 搜索，上限三步、2,400 个节点 |
+
+达到节点上限时使用上一轮完成搜索得到的最佳着法。种子控制随机走棋和同分着法的选择。搜索预算和走法排序参考了 [Pikafish](https://github.com/official-pikafish/Pikafish)、[Fairy-Stockfish](https://github.com/fairy-stockfish/Fairy-Stockfish) 和 [象棋巫师轻量版](https://github.com/xqbase/xqwlight)。
+
+### 用 Bot 对局预训练 MuZero
+
+从标准开局生成完整棋局，再用 MuZero learner 学习教师着法和对局结果。将预训练 checkpoint 传给在线训练入口，继续对初级 Bot 训练。
+
+```bash
+python -m zoo.board_games.chinese_chess.entry.pretrain_from_bot generate data/chinese_chess/teacher.jsonl \
+    --teacher medium --opponent easy --games 1200
+python -m zoo.board_games.chinese_chess.entry.pretrain_from_bot train data/chinese_chess/teacher.jsonl \
+    data/chinese_chess/warmup/muzero.pth.tar --device cuda
+python -m zoo.board_games.chinese_chess.entry.train_bot muzero \
+    --checkpoint data/chinese_chess/warmup/muzero.pth.tar --bot-difficulty easy \
+    --num-res-blocks 2 --num-channels 32
+```
 
 ## MDP 定义
 
@@ -50,7 +78,7 @@ python -m zoo.board_games.chinese_chess.entry.train_random_bot --help
 ### 两种主要 battle mode
 
 - `self_play_mode`：一次 `env.step(action)` 只执行一个物理着法，执行后轮换行棋方。这是 AlphaZero 自博弈和模拟环境使用的模式。
-- `play_with_bot_mode`：agent 先走一步；若未终局，内置 bot 再走一步；一次环境 step 返回 bot 走完后的局面和 agent 视角奖励。因此一个 agent episode 最多约有 250 次决策（默认物理上限仍是 500 ply）。bot 使用 NumPy RNG 随机选择当前合法着法，可通过 `env.seed(seed)` 复现实验序列。
+- `play_with_bot_mode` 中 agent 先走，若棋局继续则由 Bot 应答。一次环境 step 返回应答后的局面与 agent 视角的奖励。默认每局最多 500 个物理 ply，约 250 次 agent 决策。用 `env.seed(seed)` 复现 Bot 的走棋序列。UniZero 预设使用 `timestep_unit='decision'`，让时间索引按 agent 决策递增。
 - `eval_mode`：默认仍使用 bot；当 `agent_vs_human=True` 时，第二个半步由终端人类输入。
 
 `play_with_bot_mode` 把对手回合封装进 agent transition，便于训练“对随机 bot 作战”的单玩家策略；但对 MuZero 而言，bot 着法是 agent action 之后发生的未观测随机转移，动力学网络只能学习其近似分布。若要检查逐 ply 的确定性规则转移，应使用 `self_play_mode` 或直接调用 `simulate_action`。
@@ -60,22 +88,16 @@ python -m zoo.board_games.chinese_chess.entry.train_random_bot --help
 - `envs/xiangqi.py`：独立规则核心。实现棋子走法、蹩马腿、塞象眼、炮架、九宫和过河限制、将帅照面、自将过滤、将死/困毙、重复局面及 60 回合无吃子判和。
 - `envs/action_encoding.py`：生成固定的 2,086 个动作标签，提供动作/棋盘起终点/ICCS 字符串之间的转换，以及黑方视角所需的 180° 镜像动作映射。
 - `envs/chinese_chess_env.py`：维护观测历史、视角规范化、动作掩码、bot/human 回合、奖励和终止逻辑。`board` 字段将棋盘、历史、回合计数和位置哈希压缩为 `int16`，供 CTree reset/clone 使用。
-- `config/*_bot_mode_config.py`：AlphaZero 和 MuZero 的默认实验配置。
-- `entry/train_random_bot.py`：统一训练入口；`entry/evaluate_random_bot.py`：多 seed checkpoint 评估；两个 `*_bot_human.py`：终端对战入口。
+- `envs/bot.py` 实现可设种子与搜索预算的内置对手。
+- `config/*_bot_mode_config.py` 提供 AlphaZero、MuZero 和 UniZero 预设。
+- `entry/train_bot.py` 用于训练，`entry/evaluate_bot.py` 用于 MuZero、UniZero 的批量 checkpoint 评估，`entry/play_web.py` 用于网页对弈。
 - `entry/chinese_chess_random_bot_human.py`：最小终端示例，人类执红、内置随机 bot 执黑。
 
 ## 当前默认训练设置
 
-两份 preset 都使用 `play_with_bot_mode`、8 个 collector 环境、4 个 evaluator 环境、AdamW、学习率 `3e-4`、batch size `256`、每次收集更新 `100` 次、最多 `2e6` 环境步、每局最多 `500` 个物理 ply。默认搜索模拟次数为 `50`，提前停止阈值为平均回报 `0.9`。
+预设使用 8 个采样环境、4 个评估环境、学习率 `3e-4` 的 AdamW，每局上限 500 个物理 ply。MuZero 使用表示、动力学和预测网络，默认搜索 50 次。UniZero 使用适配 10×9 棋盘的编码器和 Transformer 世界模型，默认搜索 25 次。两个算法的奖励和值分布范围均为 `(-1, 2, 1)`，覆盖终局回报 `{-1, 0, +1}`。
 
-算法差异如下：
-
-- AlphaZero：6 个残差块、128 个通道；策略直接从真实观测预测并用 CTree MCTS 改进策略目标。
-- MuZero：6 个残差块、128 个通道；使用 57×10×9 表示网络、动力学网络和预测网络，`num_unroll_steps=5`、`td_steps=100`、折扣因子 `1.0`，动作动力学编码当前为 `not_one_hot`（把离散动作 id 归一化为一个动作平面）。当前配置传入 `reward_support_range=(-1, 1, 1)` 和 `value_support_range=(-1, 1, 1)`；由于 `torch.arange` 的上界不包含在内，实际离散支撑是 `{-1, 0}`，而环境终局奖励仍可能为 `+1`。若要让分类支撑覆盖 `{-1, 0, +1}`，上界应至少设为 `2` 并重新训练。
-
-具体字段以对应配置文件为准；本文不替代配置文件本身。
-
-训练目录通常包含 `ckpt/ckpt_best.pth.tar`、按迭代保存的 `ckpt/iteration_*.pth.tar`、训练日志和配置快照。使用 `--exp-name` 时可将这些产物写到指定目录；评估和终端对战应优先使用验证集表现最好的 `ckpt_best.pth.tar`。
+通过 `--exp-name` 指定训练目录。训练入口将模型结构写入与 `ckpt/` 同级的 `xiangqi_model.json`，供网页与评估入口恢复模型结构。评估时可以选用最佳模型或定期保存的 checkpoint。
 
 ## 收敛评估
 
@@ -85,19 +107,24 @@ python -m zoo.board_games.chinese_chess.entry.train_random_bot --help
 mean_return = win_rate - loss_rate
 ```
 
-默认 `mean_return >= 0.9` 会触发提前停止。单次 evaluator 局数较少，不能单独作为稳健的收敛结论。建议对 `ckpt_best.pth.tar` 使用至少 3 个固定 seed、每个 seed 至少 100 局：
+默认平均回报达到 `0.9` 会提前停止。用训练外的固定种子评估胜、和、负与平均回报。`--side both` 从标准开局交替执红和执黑。
 
 ```bash
-python -m zoo.board_games.chinese_chess.entry.evaluate_random_bot \
-    alphazero /path/to/ckpt_best.pth.tar \
-    --episodes 100 --seeds 0 1 2 --simulations 200
-
-python -m zoo.board_games.chinese_chess.entry.evaluate_random_bot \
-    muzero /path/to/ckpt_best.pth.tar \
-    --episodes 100 --seeds 0 1 2 --simulations 200
+python -m zoo.board_games.chinese_chess.entry.evaluate_bot muzero /path/to/checkpoint.pth.tar \
+    --bot-difficulty easy --episodes 100 --seeds 21000 21001 21002 --side both --simulations 25
 ```
 
-脚本最后输出总局数、胜率、和率和负率。评估 checkpoint 时，模型深度和宽度必须与训练时一致；AlphaZero 的 `--simulations` 必须是大于等于 4 的正整数倍数，MuZero 则使用正整数。
+将算法参数改为 `unizero` 即可评估 UniZero。使用 `--bot-difficulty random` 评估随机基线。原有 `evaluate_random_bot` 入口仍支持 AlphaZero 和 MuZero。
+
+## 网页对弈
+
+```bash
+python -m zoo.board_games.chinese_chess.entry.play_web \
+    --checkpoint muzero=/path/to/muzero/ckpt/checkpoint.pth.tar \
+    --checkpoint unizero=/path/to/unizero/ckpt/checkpoint.pth.tar
+```
+
+打开 `http://127.0.0.1:8765`，选择难度或 checkpoint，再选执红或执黑。每个 `--checkpoint` 添加一个菜单选项，直接启动即可对战内置 Bot。需要 GPU 推理时加 `--device cuda`。
 
 ## 终端人机对战
 

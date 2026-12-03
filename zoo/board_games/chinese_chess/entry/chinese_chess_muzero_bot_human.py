@@ -1,10 +1,10 @@
 """Let a human (Black) play a MuZero checkpoint (Red) in the terminal."""
 
 import argparse
+from pathlib import Path
 
-from lzero.entry import eval_muzero
-from zoo.board_games.chinese_chess.config.chinese_chess_muzero_bot_mode_config import create_config, main_config
-from zoo.board_games.chinese_chess.envs.chinese_chess_env import HUMAN_QUIT_MESSAGE
+from zoo.board_games.chinese_chess.entry.checkpoint_player import CheckpointPlayer
+from zoo.board_games.chinese_chess.envs.chinese_chess_env import ChineseChessEnv
 
 
 def main() -> None:
@@ -13,30 +13,27 @@ def main() -> None:
     parser.add_argument('--simulations', type=int, default=200, help='MCTS simulations per bot move')
     parser.add_argument('--num-res-blocks', type=int, default=None, help='override checkpoint model depth')
     parser.add_argument('--num-channels', type=int, default=None, help='override checkpoint model width')
+    parser.add_argument('--device', default='cpu')
     args = parser.parse_args()
 
-    main_config.env.agent_vs_human = True
-    main_config.env.evaluator_env_num = 1
-    main_config.env.n_evaluator_episode = 1
-    main_config.policy.evaluator_env_num = 1
-    main_config.policy.num_simulations = args.simulations
-    if args.num_res_blocks is not None:
-        main_config.policy.model.num_res_blocks = args.num_res_blocks
-    if args.num_channels is not None:
-        main_config.policy.model.num_channels = args.num_channels
-    create_config.env_manager.type = 'base'
-    try:
-        eval_muzero(
-            [main_config, create_config],
-            seed=0,
-            num_episodes_each_seed=1,
-            print_seed_details=True,
-            model_path=args.checkpoint
-        )
-    except RuntimeError as error:
-        if HUMAN_QUIT_MESSAGE not in str(error):
-            raise
-        print('Game exited.')
+    player = CheckpointPlayer(
+        'muzero', Path(args.checkpoint), simulations=args.simulations, device=args.device,
+        num_res_blocks=args.num_res_blocks, num_channels=args.num_channels,
+    )
+    env = ChineseChessEnv(dict(battle_mode='eval_mode', agent_vs_human=True, timestep_unit='decision'))
+    player.reset(0)
+    observation = env.reset()
+    while True:
+        action = player.actions({0: observation})[0]
+        step = env.step(action)
+        if step.done:
+            if step.info.get('human_quit'):
+                print('Game exited.')
+            else:
+                env.render()
+                print(f'Return for MuZero: {step.reward:+.0f}')
+            break
+        observation = step.obs
 
 
 if __name__ == '__main__':

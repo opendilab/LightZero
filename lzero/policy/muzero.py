@@ -633,8 +633,8 @@ class MuZeroPolicy(Policy):
             predicted_rewards = predicted_rewards.reshape(-1).unsqueeze(-1)
 
         return_log_dict = {
-            'collect_mcts_temperature': self._collect_mcts_temperature,
-            'collect_epsilon': self.collect_epsilon,
+            'collect_mcts_temperature': getattr(self, '_collect_mcts_temperature', 0.0),
+            'collect_epsilon': getattr(self, 'collect_epsilon', 0.0),
             'cur_lr': self._optimizer.param_groups[0]['lr'],
             'weighted_total_loss': weighted_total_loss.item(),
             'total_loss': loss.mean().item(),
@@ -908,7 +908,7 @@ class MuZeroPolicy(Policy):
 
             if not self._eval_model.training:
                 # if not in training, obtain the scalars of the value/reward
-                pred_values = self.value_inverse_scalar_transform_handle(pred_values).detach().cpu().numpy()  # shape（B, 1）
+                pred_values = self._mcts_eval.value_inverse_scalar_transform_handle(pred_values).detach().cpu().numpy()
                 latent_state_roots = latent_state_roots.detach().cpu().numpy()
                 policy_logits = policy_logits.detach().cpu().numpy().tolist()  # list shape（B, A）
 

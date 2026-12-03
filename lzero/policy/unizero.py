@@ -2143,7 +2143,9 @@ class UniZeroPolicy(MuZeroPolicy):
             self._collect_history = [deque(maxlen=length) for _ in range(self.collector_env_num)]
             self._collect_history_dirty = set()
         if self._cfg.model.model_type == 'conv':
-            self.last_batch_obs_collect = torch.zeros([self.collector_env_num, self._cfg.model.observation_shape[0], 64, 64]).to(self._cfg.device)
+            self.last_batch_obs_collect = torch.zeros(
+                (self.collector_env_num, *self._cfg.model.observation_shape), device=self._cfg.device
+            )
             self.last_batch_action_collect = [-1 for i in range(self.collector_env_num)]
         elif self._cfg.model.model_type == 'mlp':
             self.last_batch_obs_collect = torch.full(
@@ -2384,7 +2386,9 @@ class UniZeroPolicy(MuZeroPolicy):
         )
 
         if self._cfg.model.model_type == 'conv':
-            self.last_batch_obs_eval = torch.zeros([self.evaluator_env_num, self._cfg.model.observation_shape[0], 64, 64]).to(self._cfg.device)
+            self.last_batch_obs_eval = torch.zeros(
+                (self.evaluator_env_num, *self._cfg.model.observation_shape), device=self._cfg.device
+            )
             self.last_batch_action_eval = [-1 for i in range(self.evaluator_env_num)]
         elif self._cfg.model.model_type == 'mlp':
             self.last_batch_obs_eval = torch.full(

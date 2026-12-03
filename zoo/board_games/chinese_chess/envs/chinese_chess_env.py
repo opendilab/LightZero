@@ -12,7 +12,7 @@ or zero for a draw. Checkmate, stalemate, or a captured general loses; three
 repetitions, 60 no-capture rounds, or ``max_episode_steps`` plies draw.
 
 ``play_with_bot_mode`` exposes one agent transition for an agent move followed
-by a random-bot move. ``self_play_mode`` exposes every individual ply and is
+by a bot move. ``self_play_mode`` exposes every individual ply and is
 also used by AlphaZero's Python/C++ simulation environments.
 """
 
@@ -36,10 +36,13 @@ from .action_encoding import (
     move_to_uci,
     uci_to_move,
 )
+from .bot import XiangqiBot
 from .xiangqi import ADVISOR, BLACK, CANNON, ELEPHANT, HORSE, KING, PAWN, RED, ROOK, XiangqiState
 
 HISTORY_LENGTH = 4
 OBSERVATION_SHAPE = (HISTORY_LENGTH * 14 + 1, 10, 9)
+_PIECE_PLANES = np.array([PAWN, ROOK, HORSE, CANNON, ADVISOR, ELEPHANT, KING], dtype=np.int8)
+_PIECE_PLANES = np.concatenate((_PIECE_PLANES, -_PIECE_PLANES))
 _MAX_POSITION_HASHES = 121
 _HASH_CHUNKS = 4  # uint64 encoded as four uint16 values in the int16 state array.
 _SERIALIZED_HEADER_SIZE = 5
@@ -60,6 +63,8 @@ class ChineseChessEnv(BaseEnv):
         battle_mode='self_play_mode',
         battle_mode_in_simulation_env='self_play_mode',
         bot_action_type='random',
+        bot_difficulty=None,
+        timestep_unit='ply',
         agent_vs_human=False,
         prob_random_agent=0.0,
         prob_expert_agent=0.0,
@@ -85,8 +90,10 @@ class ChineseChessEnv(BaseEnv):
         self.battle_mode = merged.battle_mode
         if self.battle_mode not in ('self_play_mode', 'play_with_bot_mode', 'eval_mode'):
             raise ValueError(f'unsupported battle_mode: {self.battle_mode}')
-        if merged.bot_action_type != 'random':
-            raise ValueError("ChineseChessEnv currently supports bot_action_type='random'")
+        difficulty = merged.bot_action_type if merged.bot_difficulty is None else merged.bot_difficulty
+        self._bot = XiangqiBot(difficulty)
+        if merged.timestep_unit not in ('ply', 'decision'):
+            raise ValueError("timestep_unit must be 'ply' or 'decision'")
         self.battle_mode_in_simulation_env = merged.battle_mode_in_simulation_env
         self.agent_vs_human = bool(merged.agent_vs_human)
         self.prob_random_agent = float(merged.prob_random_agent)
@@ -217,22 +224,21 @@ class ChineseChessEnv(BaseEnv):
         return self._make_obs()
 
     def _canonical_planes(self) -> np.ndarray:
-        planes: List[np.ndarray] = []
         perspective = self._state.turn
-        piece_types = (PAWN, ROOK, HORSE, CANNON, ADVISOR, ELEPHANT, KING)
         history = list(self._history)
         history = ([history[0]] * (HISTORY_LENGTH - len(history))) + history[-HISTORY_LENGTH:]
-        for physical_board in history:
-            board = physical_board if perspective == RED else np.rot90(physical_board, 2)
-            for color in (perspective, -perspective):
-                planes.extend((board == color * piece).astype(np.float32) for piece in piece_types)
-        planes.append(np.full((10, 9), 1.0 if perspective == RED else 0.0, dtype=np.float32))
-        observation = np.stack(planes, axis=0)
+        boards = np.stack(history)
+        if perspective == BLACK:
+            boards = boards[:, ::-1, ::-1]
+        pieces = perspective * _PIECE_PLANES
+        observation = np.empty(OBSERVATION_SHAPE, dtype=np.float32)
+        observation[:-1] = (boards[:, None] == pieces[None, :, None, None]).reshape(-1, 10, 9)
+        observation[-1].fill(perspective == RED)
         return np.transpose(observation, (1, 2, 0)) if self.channel_last else observation
 
     def current_state(self) -> Tuple[np.ndarray, np.ndarray]:
         observation = self._canonical_planes()
-        return observation.copy(), observation.copy()
+        return observation, observation.copy()
 
     def _make_obs(self) -> Dict[str, Any]:
         action_mask = np.zeros(ACTION_SPACE_SIZE, dtype=np.int8)
@@ -240,17 +246,16 @@ class ChineseChessEnv(BaseEnv):
         if legal_actions:
             action_mask[legal_actions] = 1
         to_play = self.current_player if self.battle_mode == 'self_play_mode' else -1
+        timestep = self._state.ply
+        if to_play == -1 and self._cfg.timestep_unit == 'decision':
+            timestep //= 2
         return {
-            'observation': self.current_state()[1],
+            'observation': self._canonical_planes(),
             'action_mask': action_mask,
             'board': self._serialize(),
             'current_player_index': self.current_player_index,
             'to_play': to_play,
-            # MuZero's collector/evaluator use this to track the temporal
-            # position of each observation.  Keeping it in the environment
-            # observation avoids the fallback warning and remains exact when
-            # restoring a serialized CTree state.
-            'timestep': np.int64(self._state.ply),
+            'timestep': np.int64(timestep),
         }
 
     def get_done_winner(self) -> Tuple[bool, int]:
@@ -258,14 +263,12 @@ class ChineseChessEnv(BaseEnv):
         winner = 1 if result.winner == RED else 2 if result.winner == BLACK else -1
         return result.done, winner
 
-    def _player_step(self, action: int) -> BaseEnvTimestep:
+    def _apply_action(self, action: int) -> Tuple[np.float32, bool, Dict[str, Any]]:
         if isinstance(action, np.ndarray):
             if action.size != 1:
                 raise ValueError(f'action array must contain one value, got shape {action.shape}')
             action = int(action.item())
         action = int(action)
-        if action not in self.legal_actions:
-            raise ValueError(f'illegal canonical action {action}; legal actions: {self.legal_actions}')
         acting_player = self.current_player
         physical_action = self._canonical_to_physical_action(action)
         self._state.push(action_to_move(physical_action))
@@ -276,6 +279,10 @@ class ChineseChessEnv(BaseEnv):
         info: Dict[str, Any] = {'next_player': self.current_player}
         if done:
             info['eval_episode_return'] = np.float32(1.0 if winner == 1 else -1.0 if winner == 2 else 0.0)
+        return reward, done, info
+
+    def _player_step(self, action: int) -> BaseEnvTimestep:
+        reward, done, info = self._apply_action(action)
         return BaseEnvTimestep(self._make_obs(), reward, done, info)
 
     def step(self, action: int) -> BaseEnvTimestep:
@@ -284,17 +291,16 @@ class ChineseChessEnv(BaseEnv):
                 action = self.random_action()
             return self._player_step(action)
 
-        agent_timestep = self._player_step(action)
-        if agent_timestep.done:
-            agent_timestep.obs['to_play'] = -1
-            return agent_timestep
+        reward, done, info = self._apply_action(action)
+        if done:
+            info['eval_episode_return'] = reward
+            return BaseEnvTimestep(self._make_obs(), reward, done, info)
         try:
             opponent_action = (
                 self.human_to_action() if self.battle_mode == 'eval_mode' and self.agent_vs_human else self.bot_action()
             )
         except HumanQuitError:
             obs = self._make_obs()
-            obs['to_play'] = -1
             info = {'eval_episode_return': np.float32(0.0), 'human_quit': True}
             return BaseEnvTimestep(obs, np.float32(0.0), True, info)
         opponent_timestep = self._player_step(opponent_action)
@@ -310,7 +316,10 @@ class ChineseChessEnv(BaseEnv):
         return int(self._rng.choice(actions))
 
     def bot_action(self) -> int:
-        return self.random_action()
+        if self._bot.settings.depth == 0:
+            return self.random_action()
+        move = self._bot.choose_move(self._state, self._rng, max_ply=self.max_episode_steps)
+        return self._physical_to_canonical_action(move_to_action(move))
 
     def human_to_action(self) -> int:
         self.render('human')

@@ -2,11 +2,11 @@
 
 [中文说明](README_zh.md)
 
-This directory contains a dependency-free Xiangqi environment plus runnable AlphaZero, MuZero, checkpoint-evaluation, and terminal-play entry points. The rules core, action encoding, and environment are implemented in LightZero and are suitable for algorithm experiments and regression tests.
+LightZero implements Xiangqi rules, action encoding, and configurable opponents. The examples include AlphaZero, MuZero, and UniZero training, checkpoint evaluation, and browser play.
 
 ## Quick start
 
-Run these commands from the LightZero repository root. The presets use the built-in random bot, CTree search, CUDA when enabled, and a budget of two million environment steps.
+Run the examples from the LightZero repository root. The MuZero and UniZero presets train against the easy bot with CTree search. The AlphaZero preset uses the random bot.
 
 ```bash
 # AlphaZero
@@ -14,24 +14,52 @@ python -m zoo.board_games.chinese_chess.config.chinese_chess_alphazero_bot_mode_
 
 # MuZero
 python -m zoo.board_games.chinese_chess.config.chinese_chess_muzero_bot_mode_config
+
+# UniZero
+python -m zoo.board_games.chinese_chess.config.chinese_chess_unizero_bot_mode_config
 ```
 
-For local experiments or rjob overrides, use the common entry point:
+Use the common entry point to set difficulty, seed, and the training budget.
 
 ```bash
-python -m zoo.board_games.chinese_chess.entry.train_random_bot alphazero \
-    --max-env-step 2000000 --num-simulations 50
-python -m zoo.board_games.chinese_chess.entry.train_random_bot muzero \
-    --max-env-step 2000000 --num-simulations 50
+python -m zoo.board_games.chinese_chess.entry.train_bot muzero \
+    --bot-difficulty easy --max-env-step 2000000 --eval-episodes 24
+python -m zoo.board_games.chinese_chess.entry.train_bot unizero \
+    --bot-difficulty easy --max-env-step 500000 --eval-interval-envsteps 20000 --eval-episodes 24
 ```
 
-Useful overrides include `--seed`, `--exp-name`, `--collector-env-num`, `--evaluator-env-num`, `--n-episode`, `--update-per-collect`, `--batch-size`, `--eval-freq`, `--num-res-blocks`, `--num-channels`, `--max-episode-steps`, `--stop-value`, and `--cpu`. See the complete list with:
+Use `--smoke-test` to check collection, a learner update, and checkpoint saving on CPU. Set `--eval-seed` for a separate evaluation seed. UniZero accepts `--checkpoint` to resume from a learner checkpoint with its stored step counters. Keep the training architecture options when resuming.
 
 ```bash
-python -m zoo.board_games.chinese_chess.entry.train_random_bot --help
+python -m zoo.board_games.chinese_chess.entry.train_bot --help
 ```
 
-If depth or width is overridden during training, pass the same `--num-res-blocks` and `--num-channels` values when evaluating or playing the checkpoint.
+### Opponent difficulty
+
+Set `bot_difficulty` in the environment or use `--bot-difficulty` with the training CLI.
+
+| Level | Move selection |
+| --- | --- |
+| `random` | Uniform sample from the legal moves |
+| `easy` | 65% random moves, with a one-ply material and position search on the other turns |
+| `medium` | Iterative-deepening alpha–beta, up to two plies and 600 nodes |
+| `hard` | Iterative-deepening alpha–beta, up to three plies and 2,400 nodes |
+
+The search returns the best move from the last completed depth. Seeds control random moves and tie-breaking. The presets use bounded search and move ordering informed by [Pikafish](https://github.com/official-pikafish/Pikafish), [Fairy-Stockfish](https://github.com/fairy-stockfish/Fairy-Stockfish), and [XiangQi Wizard Light](https://github.com/xqbase/xqwlight).
+
+### Warm-start MuZero from bot games
+
+Generate complete games from the standard opening, then train on the teacher's moves and recorded outcomes with the MuZero learner.
+
+```bash
+python -m zoo.board_games.chinese_chess.entry.pretrain_from_bot generate data/chinese_chess/teacher.jsonl \
+    --teacher medium --opponent easy --games 1200
+python -m zoo.board_games.chinese_chess.entry.pretrain_from_bot train data/chinese_chess/teacher.jsonl \
+    data/chinese_chess/warmup/muzero.pth.tar --device cuda
+python -m zoo.board_games.chinese_chess.entry.train_bot muzero \
+    --checkpoint data/chinese_chess/warmup/muzero.pth.tar --bot-difficulty easy \
+    --num-res-blocks 2 --num-channels 32
+```
 
 ## MDP definition
 
@@ -50,7 +78,7 @@ The environment is registered as `chinese_chess` and follows the DI-engine envir
 ### Battle modes
 
 - `self_play_mode`: one `env.step(action)` executes one physical move and then changes the side to move. This is used by AlphaZero self-play and simulation environments.
-- `play_with_bot_mode`: the agent moves first; if the game is not over, the built-in bot moves once. The returned observation is after both physical plies, and the reward is from the agent's perspective. With the default 500-ply limit, an agent episode has at most about 250 decisions. The bot samples a legal move using NumPy's RNG; `env.seed(seed)` makes the sequence reproducible.
+- `play_with_bot_mode`: the agent moves first; if the game is not over, the selected bot moves once. The returned observation follows both physical plies, and the reward is from the agent's perspective. With the default 500-ply limit, an agent episode has at most about 250 decisions. `env.seed(seed)` makes the opponent sequence reproducible. The UniZero preset sets `timestep_unit='decision'` for one temporal step per agent transition.
 - `eval_mode`: uses the bot by default; with `agent_vs_human=True`, the second half-move is read from the terminal.
 
 Wrapping the bot reply inside one transition is convenient for single-agent training, but it also makes the transition stochastic from the agent's `(state, action)` alone: MuZero does not observe the bot's intermediate move. Use `self_play_mode` or `simulate_action` when testing one-ply deterministic dynamics.
@@ -60,17 +88,16 @@ Wrapping the bot reply inside one transition is convenient for single-agent trai
 - `envs/xiangqi.py`: standalone rules core covering piece movement, horse-leg and elephant-eye blocking, cannon screens, palaces, river restrictions, flying generals, self-check filtering, checkmate/stalemate, repetition, and the 60-move no-capture rule.
 - `envs/action_encoding.py`: builds the fixed 2,086-label action space, conversion helpers, ICCS formatting, and the 180° mirrored action mapping used for the Black canonical view.
 - `envs/chinese_chess_env.py`: handles history planes, canonical views, masks, bot/human turns, rewards, termination, and CTree state serialization. The serialized `int16` payload contains board history, turn/clock metadata, and recent position hashes.
-- `config/*_bot_mode_config.py`: default AlphaZero and MuZero experiments.
-- `entry/train_random_bot.py`: common training CLI; `entry/evaluate_random_bot.py`: multi-seed checkpoint evaluation; `entry/*_bot_human.py`: terminal play.
+- `envs/bot.py`: seeded opponent presets with bounded alpha–beta search.
+- `config/*_bot_mode_config.py`: AlphaZero, MuZero, and UniZero presets.
+- `entry/train_bot.py`: training CLI. `entry/evaluate_bot.py`: batched MuZero and UniZero checkpoint evaluation. `entry/play_web.py`: browser play.
 - `entry/chinese_chess_random_bot_human.py`: minimal terminal example for a human (Red) versus the built-in random bot (Black).
 
 ## Current presets
 
-Both presets use `play_with_bot_mode`, eight collector environments, four evaluator environments, AdamW with learning rate `3e-4`, batch size `256`, 100 updates per collection, a two-million-environment-step budget, and 500 physical plies per game. The default search budget is 50 simulations and the early-stop threshold is mean return `0.9`.
+The presets use eight collector environments, four evaluator environments, AdamW with learning rate `3e-4`, and a 500-ply game limit. MuZero uses a representation, dynamics, and prediction network with 50 search simulations. UniZero uses a rectangular-board encoder and Transformer world model with 25 simulations. Their reward and value ranges are `(-1, 2, 1)`, yielding support `{-1, 0, +1}`.
 
-AlphaZero uses six residual blocks with 128 channels and improves policy targets with CTree MCTS. MuZero uses the same 57×10×9 representation with representation, dynamics, and prediction networks; its current preset uses five unroll steps, `td_steps=100`, discount `1.0`, and scalar normalized (`not_one_hot`) action encoding. The config passes `reward_support_range=(-1, 1, 1)` and `value_support_range=(-1, 1, 1)`; because `torch.arange` excludes its upper bound, the actual categorical support is `{-1, 0}` even though the environment can return terminal reward `+1`. To cover `{-1, 0, +1}`, set the upper bound to at least `2` and retrain. The exact source of truth is the corresponding config file.
-
-Training directories normally contain `ckpt/ckpt_best.pth.tar`, per-iteration `ckpt/iteration_*.pth.tar`, logs, and a config snapshot. Use `--exp-name` to choose the output directory; use `ckpt_best.pth.tar` for evaluation and terminal play.
+Choose an output directory with `--exp-name`. The training CLI saves `xiangqi_model.json` alongside `ckpt/` so the browser and evaluator can restore the model dimensions. Use a best or periodic checkpoint for play.
 
 ## Checkpoint evaluation
 
@@ -80,19 +107,24 @@ The evaluator reports mean return:
 mean_return = win_rate - loss_rate
 ```
 
-The preset stops early at `mean_return >= 0.9`. Because an internal evaluator uses relatively few games, a single evaluator result is not a robust convergence claim. Evaluate the best checkpoint on at least 100 games for each of three fixed seeds:
+The default early-stop threshold is mean return `0.9`. Use fixed seeds outside training to report wins, draws, losses, and mean return. `--side both` alternates colors from the standard opening.
 
 ```bash
-python -m zoo.board_games.chinese_chess.entry.evaluate_random_bot \
-    alphazero /path/to/ckpt_best.pth.tar \
-    --episodes 100 --seeds 0 1 2 --simulations 200
-
-python -m zoo.board_games.chinese_chess.entry.evaluate_random_bot \
-    muzero /path/to/ckpt_best.pth.tar \
-    --episodes 100 --seeds 0 1 2 --simulations 200
+python -m zoo.board_games.chinese_chess.entry.evaluate_bot muzero /path/to/checkpoint.pth.tar \
+    --bot-difficulty easy --episodes 100 --seeds 21000 21001 21002 --side both --simulations 25
 ```
 
-The command prints aggregate win, draw, and loss rates. AlphaZero simulation counts must be positive multiples of four; MuZero accepts any positive integer.
+The same command accepts `unizero`. For the random baseline, set `--bot-difficulty random`. The original `evaluate_random_bot` entry still supports AlphaZero and MuZero.
+
+## Browser play
+
+```bash
+python -m zoo.board_games.chinese_chess.entry.play_web \
+    --checkpoint muzero=/path/to/muzero/ckpt/checkpoint.pth.tar \
+    --checkpoint unizero=/path/to/unizero/ckpt/checkpoint.pth.tar
+```
+
+Open `http://127.0.0.1:8765`. Select a built-in opponent or one of the registered checkpoints and choose a side. Supply `--checkpoint` once per model you want in the menu. Start the server without checkpoint arguments to play the built-in bots. Use `--device cuda` when you want GPU inference.
 
 ## Terminal play against a checkpoint
 

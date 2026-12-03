@@ -113,8 +113,8 @@ setup(
         *find_packages(include=('zoo', 'zoo.*')),
     ],
     package_data={
-        package_name: ['*.yaml']
-        for package_name in find_packages(include=('lzero.*',))
+        **{package_name: ['*.yaml'] for package_name in find_packages(include=('lzero.*',))},
+        'zoo.board_games.chinese_chess.entry': ['web/*.html', 'web/*.css', 'web/*.js'],
     },
     python_requires=">=3.7",
     install_requires=requirements,

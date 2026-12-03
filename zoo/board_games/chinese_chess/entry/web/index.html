@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>中国象棋 · LightZero</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="board.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="brand">LightZero</div>
+    <h1>中国象棋</h1>
+  </header>
+  <main class="workspace">
+    <section class="play-area" aria-label="棋局">
+      <div class="status" id="status" role="status" aria-live="polite">正在加载棋局…</div>
+      <div class="board">
+        <canvas id="lines" width="720" height="800" aria-hidden="true"></canvas>
+        <div id="squares" class="squares" aria-label="棋盘"></div>
+      </div>
+    </section>
+    <aside class="sidebar">
+      <section class="settings" aria-labelledby="new-game-title">
+        <h2 id="new-game-title">对局设置</h2>
+        <form id="new-game">
+          <label for="opponent">对手</label>
+          <select id="opponent" required></select>
+          <label for="side">执棋</label>
+          <select id="side">
+            <option value="red">红方</option>
+            <option value="black">黑方</option>
+          </select>
+          <button type="submit" class="primary" id="start" disabled>开始新局</button>
+        </form>
+      </section>
+      <section class="record" aria-labelledby="record-title">
+        <h2 id="record-title">走棋记录</h2>
+        <div class="moves">
+          <table>
+            <thead>
+              <tr><th scope="col">回合</th><th scope="col">红方</th><th scope="col">黑方</th></tr>
+            </thead>
+            <tbody id="history"></tbody>
+          </table>
+        </div>
+      </section>
+    </aside>
+  </main>
+</body>
+</html>
