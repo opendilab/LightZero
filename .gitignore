@@ -1415,6 +1415,7 @@ htmlcov
 .python-version
 /name.txt
 /summary_log
+/AGENTS.md
 policy_*
 /data
 .vscode
