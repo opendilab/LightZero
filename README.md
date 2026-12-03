@@ -3,7 +3,7 @@
 # LightZero
 
 <div align="center">
-    <img width="1000" src="LightZero.png" alt="LightZero">
+    <img width="1000" src="docs/source/_static/LightZero.png" alt="LightZero">
 </div>
 
 ---

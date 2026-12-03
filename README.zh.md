@@ -3,7 +3,7 @@
 # LightZero
 
 <div align="center">
-    <img width="1000px" height="auto" src="https://github.com/opendilab/LightZero/blob/main/LightZero.png"></a>
+    <img width="1000" src="docs/source/_static/LightZero.png" alt="LightZero">
 </div>
 
 ---
