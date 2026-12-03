@@ -15,8 +15,6 @@ if TYPE_CHECKING:
     from lzero.mcts.ctree.ctree_muzero import mz_tree as mz_ctree
     from lzero.mcts.ctree.ctree_gumbel_muzero import gmz_tree as gmz_ctree
 
-from lzero.mcts.tree_search.unizero_siblings import SiblingInference
-
 from line_profiler import line_profiler
 
 class UniZeroMCTSCtree(object):
@@ -118,22 +116,22 @@ class UniZeroMCTSCtree(object):
                     raise ValueError('Batched edge inference requires single-task UniZero')
                 if self._batch_leaves and any(player != -1 for player in to_play_batch):
                     raise ValueError('Batched leaf search requires single-player UniZero')
-                inference = SiblingInference(
+                from lzero.mcts.tree_search.unizero_batched_search import BatchedUniZeroSearch
+
+                inference = BatchedUniZeroSearch(
                     model.world_model, latent_state_roots, self.reward_inverse_scalar_transform_handle,
                     self.value_inverse_scalar_transform_handle
                 )
                 if self._batch_leaves:
                     children, self.last_search_depth_mean = inference.search_leaves(roots, self._cfg)
                 else:
-                    children, self.last_search_depth_mean = inference.search(roots, self._cfg, to_play_batch)
+                    children, self.last_search_depth_mean = inference.search_siblings(roots, self._cfg, to_play_batch)
                 self.last_search_batch_stats = dict(
                     visits=roots.num * self._cfg.num_simulations, prefetch_hits=inference.prefetch_hits,
                     inference_batches=inference.batches, edges_evaluated=inference.edges_evaluated,
                     selection_rounds=inference.selection_rounds,
                     **{f'inference_batches_of_{size}': count for size, count in inference.inference_batch_sizes.items()},
                 )
-                if self._prefetch_siblings:
-                    self.last_sibling_search_stats = self.last_search_batch_stats
                 return children
 
             # Store the latent state of each possible action at the MCTS root for each environment.

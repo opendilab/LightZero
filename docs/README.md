@@ -8,25 +8,25 @@ The LightZero documentation can be found [here](https://opendilab.github.io/Ligh
 
 For those interested in customizing environments and algorithms, we provide relevant guides:
 
-- [Customize Environments](https://github.com/opendilab/LightZero/blob/main/docs/en/source//tutorials/envs/customize_envs.md)
-- [Customize Algorithms](https://github.com/opendilab/LightZero/blob/main/docs/en/source//tutorials/algos/customize_algos.md)
-- [How to Set Configuration Files?](https://github.com/opendilab/LightZero/blob/main/docs/en/source//tutorials/config/config.md)
-- [Logging and Monitoring System](https://github.com/opendilab/LightZero/blob/main/docs/en/source//tutorials/logs/logs.md)
-- [MuZero / UniZero Async Segment Pipeline](async_pipeline_muzero_unizero.md) / [中文说明](async_pipeline_muzero_unizero_zh.md)
+- [Customize Environments](source/tutorials/envs/customize_envs.md)
+- [Customize Algorithms](source/tutorials/algos/customize_algos.md)
+- [Configuration Guide](source/tutorials/config/config.md)
+- [Logging and Monitoring System](source/tutorials/logs/logs.md)
+- [MuZero / UniZero Async Segment Pipeline](source/tutorials/algos/async_pipeline_muzero_unizero.md) / [中文说明](source/tutorials/algos/async_pipeline_muzero_unizero_zh.md)
 - [UniZero + PPO](source/tutorials/algos/unizero_ppo.md) / [中文说明](source/tutorials/algos/unizero_ppo_zh.md)
+- UniZero Atari · [长训配置与 MsPacman 10M](source/tutorials/algos/unizero_mspacman_10m_zh.md) · [Pong 并行搜索](source/tutorials/algos/unizero_pong_parallel_search_zh.md)
 
 Should you have any questions, feel free to contact us for support.
 
 
 # ⚙️ Local Docs Generation
+
+Run from the repository root, then open `docs/build/html/index.html`.
+
 ```bash
-# step 1: install
-cd LightZero
-pip install -r requirements-doc.txt
-# step 2: compile docs
-cd LightZero/docs/source
-make live
-# step 3: open http://127.0.0.1:8000 in your browser, and explore it!
+python -m pip install -r requirements-doc.txt
+python -m pip install -e .
+python -m sphinx -b html docs/source docs/build/html
 ```
 
 # 🌏 Citing LightZero-docs

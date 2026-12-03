@@ -1,5 +1,3 @@
-import json
-
 import pytest
 
 from zoo.atari.config import (
@@ -14,24 +12,18 @@ def _unizero_policy():
     return UniZeroPolicy
 
 
-def test_mspacman_fast_search_pair_only_changes_sibling_width(tmp_path):
-    from zoo.atari.entry.mspacman.sweep import FAST_ARMS, prepare
-
-    prepare(tmp_path, 0, FAST_ARMS)
-    recipes = []
-    for arm in FAST_ARMS:
-        job = tmp_path / 'runs' / arm
-        recipe = json.loads((job / 'recipe.json').read_text())
-        assert recipe['main'].pop('exp_name') == str(job)
-        assert recipe['main']['env']['env_id'] == 'ALE/MsPacman-v5'
-        assert recipe['main']['policy']['model']['world_model_cfg']['checkpoint_learner_context_heads'] is False
-        assert json.loads((job / 'job.json').read_text())['budget'] == 10_000_000
-        recipes.append(recipe)
-
-    serial, parallel = recipes
-    assert serial['main']['policy'].pop('mcts_sibling_batch_size', 1) == 1
-    assert parallel['main']['policy'].pop('mcts_sibling_batch_size') == 3
-    assert parallel == serial
+def test_mspacman_fast_search_pair_only_changes_sibling_width():
+    serial, serial_create, serial_budget = atari_unizero_segment_config.build_config(retain_context_activations=True)
+    parallel, parallel_create, parallel_budget = atari_unizero_segment_config.build_config(
+        retain_context_activations=True, mcts_sibling_batch_size=3
+    )
+    assert serial_budget == parallel_budget == 10_000_000
+    assert serial_create == parallel_create
+    assert serial.exp_name != parallel.exp_name
+    assert serial.policy.model.world_model_cfg.checkpoint_learner_context_heads is False
+    assert serial.policy.pop('mcts_sibling_batch_size') == 1
+    assert parallel.policy.pop('mcts_sibling_batch_size') == 3
+    assert parallel.policy == serial.policy
 
 
 def test_mspacman_defaults_to_history_td5():
@@ -81,6 +73,7 @@ def test_mspacman_defaults_to_history_td5():
     assert policy_config.reanalyze_partition == 0.75
     assert policy_config.replay_buffer_size == int(5e5)
     assert world_model_config.context_length == 20
+    assert world_model_config.checkpoint_learner_context_heads is True
     assert world_model_config.use_priority is False
     assert world_model_config.mcts_cache_by_node is True
     assert world_model_config.replay_context_use_prediction_window is True
@@ -139,14 +132,19 @@ def test_public_pong_entry_exposes_concurrent_leaf_search(monkeypatch):
 
     captured = {}
     monkeypatch.setattr(lzero.entry, 'train_unizero_segment',
-                        lambda configs, **kwargs: captured.update(config=configs[0]))
-    monkeypatch.setattr(sys, 'argv', ['atari_unizero_config', '--env', 'ALE/Pong-v5', '--mcts-leaf-batch-size', '3'])
+                        lambda configs, **kwargs: captured.update(config=configs[0], **kwargs))
+    monkeypatch.setattr(sys, 'argv', [
+        'atari_unizero_config', '--env', 'ALE/Pong-v5', '--mcts-leaf-batch-size', '3',
+        '--retain-context-activations', '--resume-from', 'run/ckpt/iteration_100.pth.tar',
+    ])
     atari_unizero_config.cli()
     config = captured['config']
     assert config.policy.mcts_leaf_batch_size == 3
     assert config.policy.mcts_sibling_batch_size == 1
     assert (config.policy.collect_num_simulations, config.policy.eval_num_simulations) == (25, 50)
-    assert config.exp_name.endswith('_leaves3')
+    assert not config.policy.model.world_model_cfg.checkpoint_learner_context_heads
+    assert config.exp_name.endswith('_leaves3_retain-context')
+    assert captured['model_path'] == 'run/ckpt/iteration_100.pth.tar'
 
 
 @pytest.mark.parametrize('env_id', [

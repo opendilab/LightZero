@@ -6,6 +6,7 @@ on:
       - 'setup.py'
       - 'pyproject.toml'
       - 'lzero/**'
+      - 'zoo/atari/**'
       - 'zoo/classic_control/**'
       - 'tests/test_numpy_training_compatibility.py'
       - 'tests/test_gymnasium_migration.py'
@@ -49,4 +50,6 @@ jobs:
           lzero/mcts/tests/test_unizero_replay_boundaries.py
           lzero/mcts/tests/test_unizero_sibling_search.py
           lzero/worker/tests/test_muzero_evaluator.py
+          zoo/atari/tests/test_atari_return_metrics.py
+          zoo/atari/tests/test_atari_unizero_segment_config.py
           zoo/minigrid/tests/test_minigrid_muzero_rnd.py

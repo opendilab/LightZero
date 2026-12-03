@@ -8,7 +8,7 @@ import torch
 from lzero.mcts.ctree.ctree_muzero import mz_tree
 
 
-class SiblingInference:
+class BatchedUniZeroSearch:
     """Cache batched predictions by tree edge for the lifetime of one search."""
 
     def __init__(self, model, roots, reward_transform, value_transform):
@@ -23,7 +23,7 @@ class SiblingInference:
         self.contexts = {(0, i): history for i, history in enumerate(model.mcts_root_token_contexts(roots))}
         self.predictions = {}
 
-    def search(self, roots, cfg, players):
+    def search_siblings(self, roots, cfg, players):
         """Advance each tree through cache hits before batching its next inference miss."""
         stats = mz_tree.MinMaxStatsList(roots.num)
         stats.set_delta(cfg.value_delta_max)

@@ -25,16 +25,18 @@
 [![GitHub issues](https://img.shields.io/github/issues/opendilab/LightZero)](https://github.com/opendilab/LightZero/issues)
 [![GitHub pulls](https://img.shields.io/github/issues-pr/opendilab/LightZero)](https://github.com/opendilab/LightZero/pulls)
 [![Contributors](https://img.shields.io/github/contributors/opendilab/LightZero)](https://github.com/opendilab/LightZero/graphs/contributors)
-[![GitHub license](https://img.shields.io/github/license/opendilab/LightZero)](https://github.com/opendilab/LightZero/blob/master/LICENSE)
+[![GitHub license](https://img.shields.io/github/license/opendilab/LightZero)](LICENSE)
 
-最近更新于 2026.03.11 LightZero-v0.2.0
+最近更新于 2026-12-03 · LightZero v0.3.0
 
 > LightZero 是一个轻量、高效、易懂的 MCTS+RL 开源算法库。
 
 
-[English](https://github.com/opendilab/LightZero/blob/main/README.md) | 简体中文 | [文档](https://opendilab.github.io/LightZero) | [LightZero 论文](https://arxiv.org/abs/2310.08348) | [UniZero 论文](https://openreview.net/forum?id=Gl6dF9soQo) | [ReZero 论文](https://openreview.net/forum?id=F9Y7j3AJTu) | [🔥ScaleZero 论文](https://arxiv.org/abs/2509.07945)
+[English](README.md) | 简体中文 | [文档](https://opendilab.github.io/LightZero) | [环境与示例](zoo/README.md) | [LightZero 论文](https://arxiv.org/abs/2310.08348) | [UniZero 论文](https://openreview.net/forum?id=Gl6dF9soQo) | [ReZero 论文](https://openreview.net/forum?id=F9Y7j3AJTu) | [🔥ScaleZero 论文](https://arxiv.org/abs/2509.07945)
 
 ## 研究日志
+
+- [2026.12] 修复 UniZero Atari 长训中的回放边界、观测与动作历史以及断点恢复问题。加入可选的同父节点预测预取和并发选叶，在相同访问预算下合批进行 MCTS 推理。[PR #510](https://github.com/opendilab/LightZero/pull/510) · [Pong 基准](docs/source/tutorials/algos/unizero_pong_parallel_search_zh.md)
 - [2026.02] 🔥 ScaleZero 论文已被 ICLR 2026 接收: [One Model for All Tasks: Leveraging Efficient World Models in Multi-Task Planning](https://arxiv.org/abs/2509.07945).
 - [2025.08] [ReZero 论文](https://openreview.net/forum?id=F9Y7j3AJTu)已被 CoRL 2025 RemembeRL workshop 接收。
 - [2025.06] [UniZero 论文](https://openreview.net/forum?id=Gl6dF9soQo)已被 Transactions on Machine Learning Research 2025 接收。
@@ -232,6 +234,8 @@ python3 -u zoo/board_games/tictactoe/config/tictactoe_muzero_bot_mode_config.py
 cd LightZero
 python3 -m zoo.atari.config.atari_unizero_segment_config --env ALE/Pong-v5
 ```
+
+[Atari 长训与断点恢复](docs/source/tutorials/algos/unizero_mspacman_10m_zh.md) · [Pong 并行搜索](docs/source/tutorials/algos/unizero_pong_parallel_search_zh.md)
 
 ### 实验性 MuZero 异步训练
 

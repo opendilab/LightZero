@@ -40,8 +40,8 @@ def test_sibling_inference_preserves_serial_puct(width):
             roots.prepare_no_noise([0.] * 2, priors, [-1] * 2)
             children = mcts.search(roots, model, latents.numpy(), [-1] * 2, [0, 21])
             results.append((roots.get_distributions(), roots.get_values(), children, mcts.last_search_depth_mean))
-    assert mcts.last_sibling_search_stats['visits'] == 38
-    assert mcts.last_sibling_search_stats['prefetch_hits'] > 0
+    assert mcts.last_search_batch_stats['visits'] == 38
+    assert mcts.last_search_batch_stats['prefetch_hits'] > 0
     serial, parallel = results
     assert serial[0] == parallel[0]
     assert list(map(sum, parallel[0])) == [19, 19]

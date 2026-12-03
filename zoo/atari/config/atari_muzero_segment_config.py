@@ -29,12 +29,14 @@ def _prepare_run_directory(run_dir, resume_from=None, resume_in_place=False):
     os.makedirs(run_dir)
 
 
-def build_config(
+def main(
         env_id,
         seed,
         output_root='data_lz_muzero',
         run_name=None,
         max_env_step_override=None,
+        resume_from=None,
+        resume_in_place=False,
         resume_buffer_min_transitions_override=None,
         save_ckpt_after_iter_override=None,
         periodic_ckpt_keep_last_override=None,
@@ -185,6 +187,7 @@ def build_config(
     create_config = atari_muzero_create_config
 
     # ============ use muzero_segment_collector instead of muzero_collector =============
+    from lzero.entry import train_muzero_segment
     game_name = _atari_game_name(env_id)
     if run_name is None:
         run_name = (
@@ -194,28 +197,8 @@ def build_config(
         )
     run_name = _safe_run_name(run_name)
     run_dir = os.path.relpath(os.path.abspath(os.path.join(output_root, run_name)), os.getcwd())
+    _prepare_run_directory(run_dir, resume_from=resume_from, resume_in_place=resume_in_place)
     main_config.exp_name = run_dir
-    return main_config, create_config, max_env_step
-
-
-def main(
-        env_id,
-        seed,
-        output_root='data_lz_muzero',
-        run_name=None,
-        max_env_step_override=None,
-        resume_from=None,
-        resume_in_place=False,
-        resume_buffer_min_transitions_override=None,
-        save_ckpt_after_iter_override=None,
-        periodic_ckpt_keep_last_override=None,
-):
-    from lzero.entry import train_muzero_segment
-    main_config, create_config, max_env_step = build_config(
-        env_id, seed, output_root, run_name, max_env_step_override,
-        resume_buffer_min_transitions_override, save_ckpt_after_iter_override, periodic_ckpt_keep_last_override,
-    )
-    _prepare_run_directory(main_config.exp_name, resume_from=resume_from, resume_in_place=resume_in_place)
     train_muzero_segment(
         [main_config, create_config], seed=seed, model_path=resume_from, max_env_step=max_env_step
     )

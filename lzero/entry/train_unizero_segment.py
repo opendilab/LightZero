@@ -8,20 +8,18 @@ import torch
 import wandb
 from ding.config import compile_config
 from ding.envs import create_env_manager, get_vec_env_setting
-from ding.policy import create_policy
+from ding.policy import Policy, create_policy
 from ding.rl_utils import get_epsilon_greedy_fn
 from ding.utils import EasyTimer, get_rank, get_world_size, set_pkg_seed
 from ding.worker import BaseLearner
 from ditk import logging
-from lzero.entry.utils import log_buffer_memory_usage
 from lzero.policy import visit_count_temperature
 from lzero.policy.random_policy import LightZeroRandomPolicy
 from lzero.worker import MuZeroEvaluator as Evaluator
 from lzero.worker import MuZeroSegmentCollector as Collector
-from tensorboardX import SummaryWriter
 from torch.utils.tensorboard import SummaryWriter
 
-from .utils import calculate_update_per_collect, random_collect
+from .utils import calculate_update_per_collect, log_buffer_memory_usage, random_collect
 
 timer = EasyTimer()
 
@@ -241,7 +239,6 @@ def train_unizero_segment(
         model_path: Optional[str] = None,
         max_train_iter: Optional[int] = int(1e10),
         max_env_step: Optional[int] = int(1e10),
-        experiment=None,
 ) -> 'Policy':
     """
     Overview:
@@ -292,7 +289,7 @@ def train_unizero_segment(
     evaluator_env = create_env_manager(cfg.env.manager, [partial(env_fn, cfg=c) for c in evaluator_env_cfg])
 
     collector_env.seed(cfg.seed)
-    evaluator_env.seed(getattr(experiment, 'evaluation_seed', cfg.policy.get('evaluation_seed', cfg.seed)), dynamic_seed=False)
+    evaluator_env.seed(cfg.policy.get('evaluation_seed', cfg.seed), dynamic_seed=False)
     set_pkg_seed(cfg.seed, use_cuda=torch.cuda.is_available())
 
     policy = create_policy(cfg.policy, model=model, enable_field=['learn', 'collect', 'eval'])
@@ -312,11 +309,9 @@ def train_unizero_segment(
         else:
             # Raw model weights file.
             policy._learn_model.load_state_dict(checkpoint)
+        del checkpoint
         logging.info(f'Loading model from {model_path} end! '
                      f'(resume_train_iter={resume_train_iter}, resume_envstep={resume_envstep})')
-
-    if experiment is not None:
-        experiment.prepare_policy(policy)
 
     # Create worker components: learner, collector, evaluator, replay buffer, commander
     if get_rank() == 0:
@@ -388,6 +383,7 @@ def train_unizero_segment(
     eval_interval_envsteps = cfg.policy.get('eval_interval_envsteps')
     if eval_interval_envsteps is not None and eval_interval_envsteps <= 0:
         raise ValueError('eval_interval_envsteps must be positive')
+    save_eval_checkpoint = learner.save_checkpoint if cfg.policy.get('save_ckpt_in_eval', True) else None
     buffer_reanalyze_freq, reanalyze_batch_size, reanalyze_partition = (
         _resolve_segment_reanalyze_settings(cfg.policy)
     )
@@ -431,25 +427,21 @@ def train_unizero_segment(
             collect_kwargs['epsilon'] = epsilon_greedy_fn(collector.envstep)
 
         # Evaluate policy performance
-        if experiment is not None:
-            if experiment.before_collect(learner, collector, evaluator, replay_buffer):
-                break
+        if eval_interval_envsteps is None:
+            due = _should_evaluate_at_train_iter(learner.train_iter, last_evaluated_train_iter, evaluator)
         else:
-            if eval_interval_envsteps is None:
-                due = _should_evaluate_at_train_iter(learner.train_iter, last_evaluated_train_iter, evaluator)
-            else:
-                due = (last_eval_envstep is None or
-                       collector.envstep // eval_interval_envsteps > last_eval_envstep // eval_interval_envsteps)
-            if due:
-                save_ckpt_fn = learner.save_checkpoint if getattr(cfg.policy, 'save_ckpt_in_eval', True) else None
-                stop, _ = evaluator.eval(save_ckpt_fn, learner.train_iter, collector.envstep)
-                last_evaluated_train_iter = learner.train_iter
-                last_eval_envstep = collector.envstep
-                if stop:
-                    break
+            due = (last_eval_envstep is None or
+                   collector.envstep // eval_interval_envsteps > last_eval_envstep // eval_interval_envsteps)
+        if due:
+            stop, _ = evaluator.eval(save_eval_checkpoint, learner.train_iter, collector.envstep)
+            last_evaluated_train_iter = learner.train_iter
+            last_eval_envstep = collector.envstep
+            if stop:
+                break
 
         # Collect new data
         new_data = collector.collect(train_iter=learner.train_iter, policy_kwargs=collect_kwargs)
+        learner.collector_envstep = collector.envstep
 
         # Determine updates per collection
         update_per_collect = calculate_update_per_collect(cfg, new_data, world_size)
@@ -532,8 +524,6 @@ def train_unizero_segment(
 
                 train_data.append(learner.train_iter)
                 log_vars = learner.train(train_data, collector.envstep)
-                if experiment is not None:
-                    experiment.record_update(log_vars)
 
                 if cfg.policy.use_priority:
                     replay_buffer.update_priority(train_data, log_vars[0]['value_priority_orig'])
@@ -543,15 +533,8 @@ def train_unizero_segment(
         if periodic_ckpt_keep_last > 0 and rank == 0:
             _prune_periodic_checkpoints(cfg.exp_name, periodic_ckpt_keep_last)
 
-        # Check stopping criteria
-        if collector.envstep >= max_env_step or learner.train_iter >= max_train_iter:
-            break
-
-    if experiment is not None:
-        experiment.finish(learner, collector, evaluator, replay_buffer)
-    elif eval_interval_envsteps is not None and last_eval_envstep != collector.envstep:
-        save_ckpt_fn = learner.save_checkpoint if getattr(cfg.policy, 'save_ckpt_in_eval', True) else None
-        evaluator.eval(save_ckpt_fn, learner.train_iter, collector.envstep)
+    if eval_interval_envsteps is not None and last_eval_envstep != collector.envstep:
+        evaluator.eval(save_eval_checkpoint, learner.train_iter, collector.envstep)
     learner.call_hook('after_run')
     if cfg.policy.use_wandb:
         wandb.finish()

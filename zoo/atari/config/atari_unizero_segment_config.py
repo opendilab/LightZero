@@ -21,6 +21,7 @@ def build_config(
         run_name=None,
         mcts_sibling_batch_size=1,
         mcts_leaf_batch_size=1,
+        retain_context_activations=False,
 ):
     action_space_size = atari_env_action_space_map[env_id]
     is_pong = env_id in ('ALE/Pong-v5', 'PongNoFrameskip-v4')
@@ -92,6 +93,7 @@ def build_config(
                         max_blocks=num_unroll_steps,
                         max_tokens=2 * num_unroll_steps,
                         **full_context_world_model_config(num_unroll_steps),
+                        checkpoint_learner_context_heads=not retain_context_activations,
                         action_space_size=action_space_size,
                         num_layers=num_layers,
                         num_heads=8,
@@ -249,6 +251,8 @@ def build_config(
             run_name += f'_siblings{mcts_sibling_batch_size}'
         if mcts_leaf_batch_size > 1:
             run_name += f'_leaves{mcts_leaf_batch_size}'
+        if retain_context_activations:
+            run_name += '_retain-context'
     else:
         run_name = _safe_run_name(run_name)
     main_config.exp_name = (
@@ -266,6 +270,8 @@ def main(
         run_name=None,
         mcts_sibling_batch_size=1,
         mcts_leaf_batch_size=1,
+        retain_context_activations=False,
+        resume_from=None,
 ):
     main_config, create_config, max_env_step = build_config(
         env_id,
@@ -276,13 +282,14 @@ def main(
         run_name=run_name,
         mcts_sibling_batch_size=mcts_sibling_batch_size,
         mcts_leaf_batch_size=mcts_leaf_batch_size,
+        retain_context_activations=retain_context_activations,
     )
 
     from lzero.entry import train_unizero_segment
     train_unizero_segment(
         [main_config, create_config],
         seed=seed,
-        model_path=main_config.policy.model_path,
+        model_path=resume_from or main_config.policy.model_path,
         max_env_step=max_env_step,
     )
 
@@ -290,13 +297,16 @@ def main(
 def cli():
     import argparse
 
-    parser = argparse.ArgumentParser(description='Train the stable UniZero Atari baseline or fixed-augmentation recipe.')
+    parser = argparse.ArgumentParser(description='Train single-task Atari UniZero with history-conditioned TD(5).')
     parser.add_argument('--env', type=str, default='ALE/MsPacman-v5', help='Atari environment id.')
     parser.add_argument('--seed', type=int, default=0, help='Random seed.')
     parser.add_argument('--mcts-sibling-batch-size', type=int, default=1,
                         help='Maximum legal sibling predictions per parent. One keeps the legacy search.')
     parser.add_argument('--mcts-leaf-batch-size', type=int, default=1,
                         help='Maximum distinct leaves selected per root before inference and backup.')
+    parser.add_argument('--retain-context-activations', action='store_true',
+                        help='Use more GPU memory to skip recomputing contextual activations during backpropagation.')
+    parser.add_argument('--resume-from', help='Resume from a learner checkpoint, collecting fresh replay.')
     augmentation_group = parser.add_mutually_exclusive_group()
     augmentation_group.add_argument(
         '--use-augmentation', dest='use_augmentation', action='store_true',
@@ -331,6 +341,8 @@ def cli():
         run_name=args.run_name,
         mcts_sibling_batch_size=args.mcts_sibling_batch_size,
         mcts_leaf_batch_size=args.mcts_leaf_batch_size,
+        retain_context_activations=args.retain_context_activations,
+        resume_from=args.resume_from,
     )
 
 
