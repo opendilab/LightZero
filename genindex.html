@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Index &mdash; LightZero 0.1.0 documentation</title>
+  <title>Index &mdash; LightZero 0.3.0 documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css" />
       <link rel="stylesheet" type="text/css" href="_static/css/style.css" />
@@ -36,6 +36,9 @@
           <a href="index_zh.html" class="icon icon-home">
             LightZero
           </a>
+              <div class="version">
+                0.3
+              </div>
 <div role="search">
   <form id="rtd-search-form" class="wy-form" action="search.html" method="get">
     <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
@@ -50,6 +53,8 @@
 <li class="toctree-l1"><a class="reference internal" href="tutorials/algos/customize_algos_zh.html">LightZero 中如何自定义算法?</a></li>
 <li class="toctree-l1"><a class="reference internal" href="tutorials/algos/async_pipeline_muzero_unizero_zh.html">MuZero / UniZero 异步训练流水线（Async Segment Pipeline）</a></li>
 <li class="toctree-l1"><a class="reference internal" href="tutorials/algos/unizero_ppo_zh.html">UniZero + PPO</a></li>
+<li class="toctree-l1"><a class="reference internal" href="tutorials/algos/unizero_mspacman_10m_zh.html">UniZero Atari 长训与 MsPacman 10M 实验</a></li>
+<li class="toctree-l1"><a class="reference internal" href="tutorials/algos/unizero_pong_parallel_search_zh.html">UniZero Pong 的树内并行搜索</a></li>
 <li class="toctree-l1"><a class="reference internal" href="tutorials/envs/customize_envs_zh.html">LightZero 中如何自定义环境?</a></li>
 <li class="toctree-l1"><a class="reference internal" href="tutorials/config/config_zh.html">LightZero 中如何设置配置文件？</a></li>
 <li class="toctree-l1"><a class="reference internal" href="tutorials/logs/logs_zh.html">LightZero的日志监控体系</a></li>
@@ -1713,8 +1718,6 @@
 </li>
       <li><a href="api_doc/policy/index.html#lzero.policy.unizero.UniZeroPolicy._interval_env_ids">_interval_env_ids() (lzero.policy.unizero.UniZeroPolicy static method)</a>
 </li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api_doc/model/alphazero_model.html#lzero.model.alphazero_model.AlphaZeroModel._is_full_backward_hook">_is_full_backward_hook (lzero.model.alphazero_model.AlphaZeroModel attribute)</a>
 
       <ul>
@@ -1775,6 +1778,8 @@
         <li><a href="api_doc/model/stochastic_muzero_model_mlp.html#lzero.model.stochastic_muzero_model_mlp.StochasticMuZeroModelMLP._is_full_backward_hook">(lzero.model.stochastic_muzero_model_mlp.StochasticMuZeroModelMLP attribute)</a>
 </li>
       </ul></li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="api_doc/model/stochastic_muzero_model.html#lzero.model.stochastic_muzero_model.OnehotArgmax._is_pure_view">_is_pure_view (lzero.model.stochastic_muzero_model.OnehotArgmax attribute)</a>
 </li>
       <li><a href="api_doc/model/alphazero_model.html#lzero.model.alphazero_model.AlphaZeroModel._load_from_state_dict">_load_from_state_dict() (lzero.model.alphazero_model.AlphaZeroModel method)</a>
@@ -2364,6 +2369,8 @@
 </li>
       </ul></li>
       <li><a href="api_doc/policy/index.html#lzero.policy.unizero.UniZeroPolicy._normalize_ready_env_id">_normalize_ready_env_id() (lzero.policy.unizero.UniZeroPolicy static method)</a>
+</li>
+      <li><a href="api_doc/policy/index.html#lzero.policy.unizero.UniZeroPolicy._observation_pad_token_id">_observation_pad_token_id() (lzero.policy.unizero.UniZeroPolicy method)</a>
 </li>
       <li><a href="api_doc/worker/index.html#lzero.worker.muzero_collector.MuZeroCollector._output_log">_output_log() (lzero.worker.muzero_collector.MuZeroCollector method)</a>
 </li>
@@ -3189,6 +3196,12 @@
         <li><a href="api_doc/model/stochastic_muzero_model.html#lzero.model.stochastic_muzero_model.StraightThroughEstimator._state_dict_pre_hooks">(lzero.model.stochastic_muzero_model.StraightThroughEstimator attribute)</a>
 </li>
         <li><a href="api_doc/model/stochastic_muzero_model_mlp.html#lzero.model.stochastic_muzero_model_mlp.StochasticMuZeroModelMLP._state_dict_pre_hooks">(lzero.model.stochastic_muzero_model_mlp.StochasticMuZeroModelMLP attribute)</a>
+</li>
+      </ul></li>
+      <li><a href="api_doc/mcts/buffer/game_buffer.html#lzero.mcts.buffer.game_buffer.GameBuffer._td_bootstrap_state_count">_td_bootstrap_state_count() (lzero.mcts.buffer.game_buffer.GameBuffer method)</a>
+
+      <ul>
+        <li><a href="api_doc/mcts/buffer/muzero_buffer.html#lzero.mcts.buffer.game_buffer_muzero.MuZeroGameBuffer._td_bootstrap_state_count">(lzero.mcts.buffer.game_buffer_muzero.MuZeroGameBuffer method)</a>
 </li>
       </ul></li>
       <li><a href="api_doc/policy/index.html#lzero.policy.unizero.UniZeroPolicy._update_last_infer_inputs">_update_last_infer_inputs() (lzero.policy.unizero.UniZeroPolicy method)</a>

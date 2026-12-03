@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>lzero.mcts.tree_search.mcts_ctree &mdash; LightZero 0.1.0 documentation</title>
+  <title>lzero.mcts.tree_search.mcts_ctree &mdash; LightZero 0.3.0 documentation</title>
       <link rel="stylesheet" type="text/css" href="../../../../_static/pygments.css" />
       <link rel="stylesheet" type="text/css" href="../../../../_static/css/theme.css" />
       <link rel="stylesheet" type="text/css" href="../../../../_static/css/style.css" />
@@ -36,6 +36,9 @@
           <a href="../../../../index.html" class="icon icon-home">
             LightZero
           </a>
+              <div class="version">
+                0.3
+              </div>
 <div role="search">
   <form id="rtd-search-form" class="wy-form" action="../../../../search.html" method="get">
     <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
@@ -135,6 +138,8 @@
         <span class="n">env_type</span><span class="o">=</span><span class="s1">'not_board_games'</span><span class="p">,</span>
         <span class="c1"># Keep collection tie-breaking stochastic; policy eval overrides this to True.</span>
         <span class="n">deterministic</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">mcts_sibling_batch_size</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span>
+        <span class="n">mcts_leaf_batch_size</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span>
     <span class="p">)</span>
 
     <span class="nd">@classmethod</span>
@@ -153,6 +158,14 @@
         <span class="n">default_config</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">default_config</span><span class="p">()</span>
         <span class="n">default_config</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">cfg</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span> <span class="o">=</span> <span class="n">default_config</span>
+        <span class="k">for</span> <span class="n">option</span> <span class="ow">in</span> <span class="p">(</span><span class="s1">'mcts_sibling_batch_size'</span><span class="p">,</span> <span class="s1">'mcts_leaf_batch_size'</span><span class="p">):</span>
+            <span class="n">width</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="p">[</span><span class="n">option</span><span class="p">]</span>
+            <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">width</span><span class="p">,</span> <span class="nb">bool</span><span class="p">)</span> <span class="ow">or</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">width</span><span class="p">,</span> <span class="nb">int</span><span class="p">)</span> <span class="ow">or</span> <span class="n">width</span> <span class="o">&lt;</span> <span class="mi">1</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s1">'</span><span class="si">{</span><span class="n">option</span><span class="si">}</span><span class="s1"> must be a positive integer'</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_batch_leaves</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">mcts_leaf_batch_size</span> <span class="o">&gt;</span> <span class="mi">1</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_prefetch_siblings</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">mcts_sibling_batch_size</span> <span class="o">&gt;</span> <span class="mi">1</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_batch_leaves</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_prefetch_siblings</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s1">'Choose either mcts_leaf_batch_size or mcts_sibling_batch_size above 1'</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">value_support</span> <span class="o">=</span> <span class="n">DiscreteSupport</span><span class="p">(</span><span class="o">*</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">value_support_range</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">reward_support</span> <span class="o">=</span> <span class="n">DiscreteSupport</span><span class="p">(</span><span class="o">*</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">reward_support_range</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">value_inverse_scalar_transform_handle</span> <span class="o">=</span> <span class="n">InverseScalarTransform</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">value_support</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">categorical_distribution</span><span class="p">)</span>
@@ -192,6 +205,32 @@
 
             <span class="c1"># preparation some constant</span>
             <span class="n">batch_size</span> <span class="o">=</span> <span class="n">roots</span><span class="o">.</span><span class="n">num</span>
+            <span class="n">node_cache</span> <span class="o">=</span> <span class="nb">bool</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="s1">'world_model'</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s1">'mcts_cache_by_node'</span><span class="p">,</span> <span class="kc">False</span><span class="p">))</span>
+            <span class="k">if</span> <span class="n">node_cache</span><span class="p">:</span>
+                <span class="n">model</span><span class="o">.</span><span class="n">world_model</span><span class="o">.</span><span class="n">begin_mcts_search</span><span class="p">()</span>
+
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_prefetch_siblings</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">_batch_leaves</span><span class="p">:</span>
+                <span class="k">if</span> <span class="n">task_id</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s1">'Batched edge inference requires single-task UniZero'</span><span class="p">)</span>
+                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_batch_leaves</span> <span class="ow">and</span> <span class="nb">any</span><span class="p">(</span><span class="n">player</span> <span class="o">!=</span> <span class="o">-</span><span class="mi">1</span> <span class="k">for</span> <span class="n">player</span> <span class="ow">in</span> <span class="n">to_play_batch</span><span class="p">):</span>
+                    <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s1">'Batched leaf search requires single-player UniZero'</span><span class="p">)</span>
+                <span class="kn">from</span><span class="w"> </span><span class="nn">lzero.mcts.tree_search.unizero_batched_search</span><span class="w"> </span><span class="kn">import</span> <span class="n">BatchedUniZeroSearch</span>
+
+                <span class="n">inference</span> <span class="o">=</span> <span class="n">BatchedUniZeroSearch</span><span class="p">(</span>
+                    <span class="n">model</span><span class="o">.</span><span class="n">world_model</span><span class="p">,</span> <span class="n">latent_state_roots</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">reward_inverse_scalar_transform_handle</span><span class="p">,</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">value_inverse_scalar_transform_handle</span>
+                <span class="p">)</span>
+                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_batch_leaves</span><span class="p">:</span>
+                    <span class="n">children</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">last_search_depth_mean</span> <span class="o">=</span> <span class="n">inference</span><span class="o">.</span><span class="n">search_leaves</span><span class="p">(</span><span class="n">roots</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="p">)</span>
+                <span class="k">else</span><span class="p">:</span>
+                    <span class="n">children</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">last_search_depth_mean</span> <span class="o">=</span> <span class="n">inference</span><span class="o">.</span><span class="n">search_siblings</span><span class="p">(</span><span class="n">roots</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="p">,</span> <span class="n">to_play_batch</span><span class="p">)</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">last_search_batch_stats</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">(</span>
+                    <span class="n">visits</span><span class="o">=</span><span class="n">roots</span><span class="o">.</span><span class="n">num</span> <span class="o">*</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">num_simulations</span><span class="p">,</span> <span class="n">prefetch_hits</span><span class="o">=</span><span class="n">inference</span><span class="o">.</span><span class="n">prefetch_hits</span><span class="p">,</span>
+                    <span class="n">inference_batches</span><span class="o">=</span><span class="n">inference</span><span class="o">.</span><span class="n">batches</span><span class="p">,</span> <span class="n">edges_evaluated</span><span class="o">=</span><span class="n">inference</span><span class="o">.</span><span class="n">edges_evaluated</span><span class="p">,</span>
+                    <span class="n">selection_rounds</span><span class="o">=</span><span class="n">inference</span><span class="o">.</span><span class="n">selection_rounds</span><span class="p">,</span>
+                    <span class="o">**</span><span class="p">{</span><span class="sa">f</span><span class="s1">'inference_batches_of_</span><span class="si">{</span><span class="n">size</span><span class="si">}</span><span class="s1">'</span><span class="p">:</span> <span class="n">count</span> <span class="k">for</span> <span class="n">size</span><span class="p">,</span> <span class="n">count</span> <span class="ow">in</span> <span class="n">inference</span><span class="o">.</span><span class="n">inference_batch_sizes</span><span class="o">.</span><span class="n">items</span><span class="p">()},</span>
+                <span class="p">)</span>
+                <span class="k">return</span> <span class="n">children</span>
 
             <span class="c1"># Store the latent state of each possible action at the MCTS root for each environment.</span>
             <span class="n">first_action_latent_map</span> <span class="o">=</span> <span class="p">{</span><span class="n">env_id</span><span class="p">:</span> <span class="p">{}</span> <span class="k">for</span> <span class="n">env_id</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">batch_size</span><span class="p">)}</span> <span class="c1"># {env_id: {action: latent_state}} </span>
@@ -261,24 +300,27 @@
                     <span class="p">)</span>
                 <span class="n">search_depth_sums</span> <span class="o">+=</span> <span class="n">search_depth_array</span>
                 <span class="n">search_depth_counts</span> <span class="o">+=</span> <span class="mi">1</span>
+                <span class="n">node_kwargs</span> <span class="o">=</span> <span class="p">{</span><span class="s1">'parent_node_ids'</span><span class="p">:</span> <span class="nb">list</span><span class="p">(</span><span class="nb">zip</span><span class="p">(</span>
+                    <span class="n">latent_state_index_in_search_path</span><span class="p">,</span> <span class="n">latent_state_index_in_batch</span>
+                <span class="p">))}</span> <span class="k">if</span> <span class="n">node_cache</span> <span class="k">else</span> <span class="p">{}</span>
                 <span class="c1"># print(f'simulation_index:{simulation_index}, search_depth:{search_depth}, latent_state_index_in_search_path:{latent_state_index_in_search_path}')</span>
                 <span class="k">if</span> <span class="n">timestep</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
                     <span class="c1"># for UniZero</span>
                     <span class="k">if</span> <span class="n">task_id</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                         <span class="c1"># multi task setting</span>
-                        <span class="n">network_output</span> <span class="o">=</span> <span class="n">model</span><span class="o">.</span><span class="n">recurrent_inference</span><span class="p">(</span><span class="n">state_action_history</span><span class="p">,</span> <span class="n">simulation_index</span><span class="p">,</span> <span class="n">search_depth</span><span class="p">,</span> <span class="n">task_id</span><span class="o">=</span><span class="n">task_id</span><span class="p">)</span>
+                        <span class="n">network_output</span> <span class="o">=</span> <span class="n">model</span><span class="o">.</span><span class="n">recurrent_inference</span><span class="p">(</span><span class="n">state_action_history</span><span class="p">,</span> <span class="n">simulation_index</span><span class="p">,</span> <span class="n">search_depth</span><span class="p">,</span> <span class="n">task_id</span><span class="o">=</span><span class="n">task_id</span><span class="p">,</span> <span class="o">**</span><span class="n">node_kwargs</span><span class="p">)</span>
                     <span class="k">else</span><span class="p">:</span>
                         <span class="c1"># single task setting</span>
-                        <span class="n">network_output</span> <span class="o">=</span> <span class="n">model</span><span class="o">.</span><span class="n">recurrent_inference</span><span class="p">(</span><span class="n">state_action_history</span><span class="p">,</span> <span class="n">simulation_index</span><span class="p">,</span> <span class="n">search_depth</span><span class="p">)</span>
+                        <span class="n">network_output</span> <span class="o">=</span> <span class="n">model</span><span class="o">.</span><span class="n">recurrent_inference</span><span class="p">(</span><span class="n">state_action_history</span><span class="p">,</span> <span class="n">simulation_index</span><span class="p">,</span> <span class="n">search_depth</span><span class="p">,</span> <span class="o">**</span><span class="n">node_kwargs</span><span class="p">)</span>
                 <span class="k">else</span><span class="p">:</span>
                     <span class="c1"># for UniZero using RoPE</span>
                     <span class="k">if</span> <span class="n">task_id</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                         <span class="c1"># multi task setting</span>
                         <span class="c1"># network_output = model.recurrent_inference(state_action_history, simulation_index, search_depth, timestep, task_id=task_id) # TODO: support RoPE</span>
-                        <span class="n">network_output</span> <span class="o">=</span> <span class="n">model</span><span class="o">.</span><span class="n">recurrent_inference</span><span class="p">(</span><span class="n">state_action_history</span><span class="p">,</span> <span class="n">simulation_index</span><span class="p">,</span> <span class="n">search_depth</span><span class="p">,</span> <span class="n">task_id</span><span class="o">=</span><span class="n">task_id</span><span class="p">)</span>
+                        <span class="n">network_output</span> <span class="o">=</span> <span class="n">model</span><span class="o">.</span><span class="n">recurrent_inference</span><span class="p">(</span><span class="n">state_action_history</span><span class="p">,</span> <span class="n">simulation_index</span><span class="p">,</span> <span class="n">search_depth</span><span class="p">,</span> <span class="n">task_id</span><span class="o">=</span><span class="n">task_id</span><span class="p">,</span> <span class="o">**</span><span class="n">node_kwargs</span><span class="p">)</span>
                     <span class="k">else</span><span class="p">:</span>
                         <span class="c1"># single task setting</span>
-                        <span class="n">network_output</span> <span class="o">=</span> <span class="n">model</span><span class="o">.</span><span class="n">recurrent_inference</span><span class="p">(</span><span class="n">state_action_history</span><span class="p">,</span> <span class="n">simulation_index</span><span class="p">,</span> <span class="n">search_depth</span><span class="p">,</span> <span class="n">timestep</span><span class="p">)</span>
+                        <span class="n">network_output</span> <span class="o">=</span> <span class="n">model</span><span class="o">.</span><span class="n">recurrent_inference</span><span class="p">(</span><span class="n">state_action_history</span><span class="p">,</span> <span class="n">simulation_index</span><span class="p">,</span> <span class="n">search_depth</span><span class="p">,</span> <span class="n">timestep</span><span class="p">,</span> <span class="o">**</span><span class="n">node_kwargs</span><span class="p">)</span>
 
                 <span class="n">network_output</span><span class="o">.</span><span class="n">latent_state</span> <span class="o">=</span> <span class="n">to_detach_cpu_numpy</span><span class="p">(</span><span class="n">network_output</span><span class="o">.</span><span class="n">latent_state</span><span class="p">)</span>
                 <span class="n">network_output</span><span class="o">.</span><span class="n">policy_logits</span> <span class="o">=</span> <span class="n">to_detach_cpu_numpy</span><span class="p">(</span><span class="n">network_output</span><span class="o">.</span><span class="n">policy_logits</span><span class="p">)</span>

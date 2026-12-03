@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>lzero.policy.unizero &mdash; LightZero 0.1.0 documentation</title>
+  <title>lzero.policy.unizero &mdash; LightZero 0.3.0 documentation</title>
       <link rel="stylesheet" type="text/css" href="../../../_static/pygments.css" />
       <link rel="stylesheet" type="text/css" href="../../../_static/css/theme.css" />
       <link rel="stylesheet" type="text/css" href="../../../_static/css/style.css" />
@@ -36,6 +36,9 @@
           <a href="../../../index.html" class="icon icon-home">
             LightZero
           </a>
+              <div class="version">
+                0.3
+              </div>
 <div role="search">
   <form id="rtd-search-form" class="wy-form" action="../../../search.html" method="get">
     <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
@@ -95,7 +98,7 @@
   <h1>Source code for lzero.policy.unizero</h1><div class="highlight"><pre>
 <span></span><span class="kn">import</span><span class="w"> </span><span class="nn">copy</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">logging</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">collections</span><span class="w"> </span><span class="kn">import</span> <span class="n">defaultdict</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">collections</span><span class="w"> </span><span class="kn">import</span> <span class="n">defaultdict</span><span class="p">,</span> <span class="n">deque</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Dict</span><span class="p">,</span> <span class="n">List</span><span class="p">,</span> <span class="n">Tuple</span><span class="p">,</span> <span class="n">Union</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
@@ -113,6 +116,7 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">lzero.policy.head_clip_manager</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">HeadClipConfig</span><span class="p">,</span> <span class="n">HeadClipManager</span><span class="p">,</span>
                                             <span class="n">create_head_clip_manager_from_dict</span><span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">lzero.policy.muzero</span><span class="w"> </span><span class="kn">import</span> <span class="n">MuZeroPolicy</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">lzero.policy.target_smoothing</span><span class="w"> </span><span class="kn">import</span> <span class="n">scalar_smoothing_eps</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">lzero.policy.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">initialize_pad_batch</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch.nn.utils.convert_parameters</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">parameters_to_vector</span><span class="p">,</span>
                                                <span class="n">vector_to_parameters</span><span class="p">)</span>
@@ -509,6 +513,22 @@
     <span class="k">return</span> <span class="n">augmented</span><span class="p">[:,</span> <span class="p">:</span><span class="n">root_channels</span><span class="p">],</span> <span class="n">augmented</span><span class="p">[:,</span> <span class="n">root_channels</span><span class="p">:]</span>
 
 
+<span class="k">def</span><span class="w"> </span><span class="nf">_augment_contextual_replay</span><span class="p">(</span><span class="n">image_transforms</span><span class="p">,</span> <span class="n">obs_batch</span><span class="p">,</span> <span class="n">obs_target_batch</span><span class="p">,</span> <span class="n">prefix</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Apply the sampled rollout transform to the observed prefix of each item."""</span>
+    <span class="n">frames</span><span class="p">,</span> <span class="n">actions</span><span class="p">,</span> <span class="n">lengths</span> <span class="o">=</span> <span class="n">prefix</span>
+    <span class="n">width</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">lengths</span><span class="o">.</span><span class="n">max</span><span class="p">())</span>
+    <span class="n">rows</span><span class="p">,</span> <span class="n">columns</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">nonzero</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="n">width</span><span class="p">)[</span><span class="kc">None</span><span class="p">,</span> <span class="p">:]</span> <span class="o">&lt;</span> <span class="n">lengths</span><span class="p">[:,</span> <span class="kc">None</span><span class="p">])</span>
+    <span class="n">rows</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">as_tensor</span><span class="p">(</span><span class="n">rows</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">obs_batch</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+    <span class="n">columns</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">as_tensor</span><span class="p">(</span><span class="n">columns</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">obs_batch</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+    <span class="n">padded</span> <span class="o">=</span> <span class="n">obs_batch</span><span class="o">.</span><span class="n">new_zeros</span><span class="p">((</span><span class="n">obs_batch</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">width</span><span class="p">,</span> <span class="o">*</span><span class="n">frames</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">:]))</span>
+    <span class="n">padded</span><span class="p">[</span><span class="n">rows</span><span class="p">,</span> <span class="n">columns</span><span class="p">]</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">as_tensor</span><span class="p">(</span><span class="n">frames</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">obs_batch</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">obs_batch</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+    <span class="n">packed_root</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">((</span><span class="n">obs_batch</span><span class="p">,</span> <span class="n">padded</span><span class="o">.</span><span class="n">flatten</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">)),</span> <span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
+    <span class="n">roots_and_history</span><span class="p">,</span> <span class="n">targets</span> <span class="o">=</span> <span class="n">augment_unizero_observation_sequence</span><span class="p">(</span><span class="n">image_transforms</span><span class="p">,</span> <span class="n">packed_root</span><span class="p">,</span> <span class="n">obs_target_batch</span><span class="p">)</span>
+    <span class="n">root_channels</span> <span class="o">=</span> <span class="n">obs_batch</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span>
+    <span class="n">history</span> <span class="o">=</span> <span class="n">roots_and_history</span><span class="p">[:,</span> <span class="n">root_channels</span><span class="p">:]</span><span class="o">.</span><span class="n">unflatten</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="p">(</span><span class="n">width</span><span class="p">,</span> <span class="n">frames</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]))</span>
+    <span class="k">return</span> <span class="n">roots_and_history</span><span class="p">[:,</span> <span class="p">:</span><span class="n">root_channels</span><span class="p">],</span> <span class="n">targets</span><span class="p">,</span> <span class="p">(</span><span class="n">history</span><span class="p">[</span><span class="n">rows</span><span class="p">,</span> <span class="n">columns</span><span class="p">],</span> <span class="n">actions</span><span class="p">,</span> <span class="n">lengths</span><span class="p">)</span>
+
+
 <span class="k">def</span><span class="w"> </span><span class="nf">resolve_eval_cache_env_offset</span><span class="p">(</span>
         <span class="n">world_model_env_num</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
         <span class="n">collector_env_num</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
@@ -681,6 +701,10 @@
                 <span class="c1"># they replay the retained token window when it rolls over.</span>
                 <span class="n">exact_kv_window_reset</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
                 <span class="n">rebuild_kv_window_from_tokens</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+                <span class="c1"># Search node identity includes its trajectory even when latents coincide.</span>
+                <span class="n">mcts_cache_by_node</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+                <span class="n">replay_context_use_prediction_window</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+                <span class="n">checkpoint_learner_context_heads</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
                 <span class="c1"># (int) The number of environments.</span>
                 <span class="n">env_num</span><span class="o">=</span><span class="mi">8</span><span class="p">,</span>
                 <span class="c1"># (float) The weight of the latent reconstruction loss.</span>
@@ -843,7 +867,12 @@
         <span class="c1"># (int) Number of training steps to decay label smoothing epsilon from start to end</span>
         <span class="n">policy_ls_eps_decay_steps</span><span class="o">=</span><span class="mi">50000</span><span class="p">,</span>
         
-        <span class="n">label_smoothing_eps</span><span class="o">=</span><span class="mf">0.1</span><span class="p">,</span>  <span class="c1"># TODO: For value</span>
+        <span class="c1"># Legacy shared scalar-head setting. Uniform smoothing changes the decoded</span>
+        <span class="c1"># scalar expectation, but removing it can destabilize value learning.</span>
+        <span class="n">label_smoothing_eps</span><span class="o">=</span><span class="mf">0.1</span><span class="p">,</span>
+        <span class="n">scalar_label_smoothing_mode</span><span class="o">=</span><span class="s1">'uniform'</span><span class="p">,</span>
+        <span class="n">reward_label_smoothing_eps</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+        <span class="n">value_label_smoothing_eps</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
 
         <span class="c1"># (bool) Whether to use continuous (fixed) label smoothing throughout training</span>
         <span class="n">use_continuous_label_smoothing</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
@@ -899,6 +928,9 @@
         <span class="n">battle_mode</span><span class="o">=</span><span class="s1">'play_with_bot_mode'</span><span class="p">,</span>
         <span class="c1"># (bool) Whether to monitor extra statistics in tensorboard.</span>
         <span class="n">monitor_extra_statistics</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+        <span class="n">learner_replay_context</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">learner_transition_context</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">restore_collect_history</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
         <span class="c1"># (bool) Whether replay-policy reanalysis should seed each MCTS root from the same</span>
         <span class="c1"># short observation/action context used online. Opt-in to preserve legacy targets.</span>
         <span class="n">contextual_reanalysis</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
@@ -932,6 +964,8 @@
         <span class="c1"># However, for some environments with a fixed episode length, to ensure the accuracy of Q-value calculations,</span>
         <span class="c1"># we should set it to True to avoid the influence of the done flag.</span>
         <span class="n">ignore_done</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="c1"># Train fixed-action segment roots with observed TD lookahead or a known terminal boundary.</span>
+        <span class="n">replay_boundary_targets</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
         <span class="c1"># (int) How many updates(iterations) to train after collector's one collection.</span>
         <span class="c1"># Bigger "update_per_collect" means bigger off-policy.</span>
         <span class="c1"># collect data -&gt; update policy-&gt; collect data -&gt; ...</span>
@@ -968,10 +1002,18 @@
         <span class="n">num_segments</span><span class="o">=</span><span class="mi">8</span><span class="p">,</span>
         <span class="c1"># (int) the number of simulations in MCTS for renalyze.</span>
         <span class="n">num_simulations</span><span class="o">=</span><span class="mi">50</span><span class="p">,</span>
+        <span class="c1"># Predict up to this many legal siblings together. One preserves the serial backend.</span>
+        <span class="n">mcts_sibling_batch_size</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span>
+        <span class="c1"># Select up to this many distinct leaves per root before inference and backup.</span>
+        <span class="n">mcts_leaf_batch_size</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span>
         <span class="c1"># (int) The number of simulations in MCTS for the collect phase.</span>
         <span class="n">collect_num_simulations</span><span class="o">=</span><span class="mi">25</span><span class="p">,</span>
         <span class="c1"># (int) The number of simulations in MCTS for the eval phase.</span>
         <span class="n">eval_num_simulations</span><span class="o">=</span><span class="mi">50</span><span class="p">,</span>
+        <span class="c1"># (bool) Preserve historical deterministic tree ties by default.</span>
+        <span class="c1"># False uses MuZero's stochastic tree ties; the final action remains</span>
+        <span class="c1"># greedy and evaluation still has no root Dirichlet noise.</span>
+        <span class="n">eval_mcts_deterministic</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
         <span class="c1"># (float) Discount factor (gamma) for returns.</span>
         <span class="n">discount_factor</span><span class="o">=</span><span class="mf">0.997</span><span class="p">,</span>
         <span class="c1"># (int) The number of steps for calculating target q_value.</span>
@@ -1174,6 +1216,9 @@
 <span class="sd">        Overview:</span>
 <span class="sd">            Learn mode init method. Called by ``self.__init__``. Initialize the learn model, optimizer and MCTS utils.</span>
 <span class="sd">        """</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_reward_label_smoothing_eps</span> <span class="o">=</span> <span class="n">scalar_smoothing_eps</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="p">,</span> <span class="s1">'reward'</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_value_label_smoothing_eps</span> <span class="o">=</span> <span class="n">scalar_smoothing_eps</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="p">,</span> <span class="s1">'value'</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_scalar_label_smoothing_mode</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'scalar_label_smoothing_mode'</span><span class="p">,</span> <span class="s1">'uniform'</span><span class="p">)</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">optim_type</span> <span class="o">==</span> <span class="s1">'SGD'</span><span class="p">:</span>
             <span class="c1"># Configure SGD optimizer</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_optimizer_world_model</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">optim</span><span class="o">.</span><span class="n">SGD</span><span class="p">(</span>
@@ -1247,8 +1292,10 @@
             <span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">value_support</span> <span class="o">=</span> <span class="n">DiscreteSupport</span><span class="p">(</span><span class="o">*</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">value_support_range</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">reward_support</span> <span class="o">=</span> <span class="n">DiscreteSupport</span><span class="p">(</span><span class="o">*</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">reward_support_range</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">value_inverse_scalar_transform_handle</span> <span class="o">=</span> <span class="n">InverseScalarTransform</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">value_support</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">categorical_distribution</span><span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">reward_inverse_scalar_transform_handle</span> <span class="o">=</span> <span class="n">InverseScalarTransform</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">reward_support</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">categorical_distribution</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">value_inverse_scalar_transform_handle</span> <span class="o">=</span> <span class="n">InverseScalarTransform</span><span class="p">(</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">value_support</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">categorical_distribution</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">reward_inverse_scalar_transform_handle</span> <span class="o">=</span> <span class="n">InverseScalarTransform</span><span class="p">(</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">reward_support</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">categorical_distribution</span><span class="p">)</span>
 
         <span class="bp">self</span><span class="o">.</span><span class="n">intermediate_losses</span> <span class="o">=</span> <span class="n">defaultdict</span><span class="p">(</span><span class="nb">float</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">l2_norm_before</span> <span class="o">=</span> <span class="mf">0.</span>
@@ -1263,21 +1310,7 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">_latest_training_pipeline_metrics</span> <span class="o">=</span> <span class="p">{}</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_last_gradient_diagnostic_iter</span> <span class="o">=</span> <span class="o">-</span><span class="mi">1</span>
 
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">model_type</span> <span class="o">==</span> <span class="s1">'conv'</span><span class="p">:</span>
-            <span class="c1"># for image-input env</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">pad_token_id</span> <span class="o">=</span> <span class="o">-</span><span class="mi">1</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="c1"># for text-input env and vector-input env</span>
-            <span class="c1"># Retrieve the tokenizer from the encoder module if it exists</span>
-            <span class="n">encoder_tokenizer</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_model</span><span class="o">.</span><span class="n">tokenizer</span><span class="o">.</span><span class="n">encoder</span><span class="p">,</span> <span class="s1">'tokenizer'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
-
-            <span class="c1"># Extract the padding token ID from the tokenizer if available, otherwise use 0 as default. Used in _reset_collect()</span>
-            <span class="c1"># The pad_token_id is used to identify padding tokens in sequences, which is essential for:</span>
-            <span class="c1"># 1. Masking padded positions during attention computation to prevent them from affecting the output</span>
-            <span class="c1"># 2. Properly handling variable-length sequences in batch processing</span>
-            <span class="c1"># 3. Distinguishing between actual tokens and padding in loss calculation</span>
-            <span class="c1"># Default value 0 is a common convention when no specific padding token is defined</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">pad_token_id</span> <span class="o">=</span> <span class="n">encoder_tokenizer</span><span class="o">.</span><span class="n">pad_token_id</span> <span class="k">if</span> <span class="n">encoder_tokenizer</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="mi">0</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">pad_token_id</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_observation_pad_token_id</span><span class="p">()</span>
 
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">use_wandb</span><span class="p">:</span>
             <span class="c1"># TODO: add the model to wandb</span>
@@ -1401,8 +1434,9 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">_target_model</span><span class="o">.</span><span class="n">eval</span><span class="p">()</span>
 
         <span class="n">current_batch</span><span class="p">,</span> <span class="n">target_batch</span><span class="p">,</span> <span class="n">train_iter</span> <span class="o">=</span> <span class="n">data</span>
-        <span class="n">obs_batch_ori</span><span class="p">,</span> <span class="n">action_batch</span><span class="p">,</span>  <span class="n">target_action_batch</span><span class="p">,</span> <span class="n">mask_batch</span><span class="p">,</span> <span class="n">indices</span><span class="p">,</span> <span class="n">weights</span><span class="p">,</span> <span class="n">make_time</span><span class="p">,</span> <span class="n">timestep_batch</span> <span class="o">=</span> <span class="n">current_batch</span>
+        <span class="n">obs_batch_ori</span><span class="p">,</span> <span class="n">action_batch</span><span class="p">,</span> <span class="n">target_action_batch</span><span class="p">,</span> <span class="n">mask_batch</span><span class="p">,</span> <span class="n">indices</span><span class="p">,</span> <span class="n">weights</span><span class="p">,</span> <span class="n">make_time</span><span class="p">,</span> <span class="n">timestep_batch</span> <span class="o">=</span> <span class="n">current_batch</span><span class="p">[:</span><span class="mi">8</span><span class="p">]</span>
         <span class="n">target_reward</span><span class="p">,</span> <span class="n">target_value</span><span class="p">,</span> <span class="n">target_policy</span> <span class="o">=</span> <span class="n">target_batch</span>
+        <span class="n">decision_prefix</span> <span class="o">=</span> <span class="n">current_batch</span><span class="p">[</span><span class="mi">8</span><span class="p">]</span> <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'learner_replay_context'</span><span class="p">,</span> <span class="kc">False</span><span class="p">)</span> <span class="k">else</span> <span class="kc">None</span>
 
         <span class="c1"># Calculate current epsilon for policy label smoothing</span>
         <span class="c1"># ==================== Continuous Label Smoothing ====================</span>
@@ -1427,9 +1461,14 @@
 
         <span class="c1"># Apply augmentations if needed</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">use_augmentation</span><span class="p">:</span>
-            <span class="n">obs_batch</span><span class="p">,</span> <span class="n">obs_target_batch</span> <span class="o">=</span> <span class="n">augment_unizero_observation_sequence</span><span class="p">(</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">image_transforms</span><span class="p">,</span> <span class="n">obs_batch</span><span class="p">,</span> <span class="n">obs_target_batch</span>
-            <span class="p">)</span>
+            <span class="k">if</span> <span class="n">decision_prefix</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">decision_prefix</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="n">obs_batch</span><span class="p">,</span> <span class="n">obs_target_batch</span><span class="p">,</span> <span class="n">decision_prefix</span> <span class="o">=</span> <span class="n">_augment_contextual_replay</span><span class="p">(</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">image_transforms</span><span class="p">,</span> <span class="n">obs_batch</span><span class="p">,</span> <span class="n">obs_target_batch</span><span class="p">,</span> <span class="n">decision_prefix</span>
+                <span class="p">)</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">obs_batch</span><span class="p">,</span> <span class="n">obs_target_batch</span> <span class="o">=</span> <span class="n">augment_unizero_observation_sequence</span><span class="p">(</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">image_transforms</span><span class="p">,</span> <span class="n">obs_batch</span><span class="p">,</span> <span class="n">obs_target_batch</span>
+                <span class="p">)</span>
 
         <span class="c1"># Prepare action batch and convert to torch tensor</span>
         <span class="n">action_batch</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">from_numpy</span><span class="p">(</span><span class="n">action_batch</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">device</span><span class="p">)</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span>
@@ -1447,11 +1486,21 @@
         <span class="n">transformed_target_value</span> <span class="o">=</span> <span class="n">scalar_transform</span><span class="p">(</span><span class="n">target_value</span><span class="p">)</span>
 
         <span class="c1"># Convert to categorical distributions</span>
-        <span class="n">target_reward_categorical</span> <span class="o">=</span> <span class="n">phi_transform</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">reward_support</span><span class="p">,</span> <span class="n">transformed_target_reward</span><span class="p">,</span> <span class="n">label_smoothing_eps</span><span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">label_smoothing_eps</span><span class="p">)</span>
-        <span class="n">target_value_categorical</span> <span class="o">=</span> <span class="n">phi_transform</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">value_support</span><span class="p">,</span> <span class="n">transformed_target_value</span><span class="p">,</span> <span class="n">label_smoothing_eps</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">label_smoothing_eps</span><span class="p">)</span>
+        <span class="n">target_reward_categorical</span> <span class="o">=</span> <span class="n">phi_transform</span><span class="p">(</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">reward_support</span><span class="p">,</span> <span class="n">transformed_target_reward</span><span class="p">,</span>
+            <span class="n">label_smoothing_eps</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_reward_label_smoothing_eps</span><span class="p">,</span>
+            <span class="n">smoothing_mode</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_scalar_label_smoothing_mode</span><span class="p">,</span>
+        <span class="p">)</span>
+        <span class="n">target_value_categorical</span> <span class="o">=</span> <span class="n">phi_transform</span><span class="p">(</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">value_support</span><span class="p">,</span> <span class="n">transformed_target_value</span><span class="p">,</span>
+            <span class="n">label_smoothing_eps</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_value_label_smoothing_eps</span><span class="p">,</span>
+            <span class="n">smoothing_mode</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_scalar_label_smoothing_mode</span><span class="p">,</span>
+        <span class="p">)</span>
 
         <span class="c1"># Prepare batch for GPT model</span>
         <span class="n">batch_for_gpt</span> <span class="o">=</span> <span class="p">{}</span>
+        <span class="k">if</span> <span class="n">decision_prefix</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">batch_for_gpt</span><span class="p">[</span><span class="s1">'decision_prefix'</span><span class="p">]</span> <span class="o">=</span> <span class="n">decision_prefix</span>
         <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">observation_shape</span><span class="p">,</span> <span class="nb">int</span><span class="p">)</span> <span class="ow">or</span> <span class="nb">len</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">observation_shape</span><span class="p">)</span> <span class="o">==</span> <span class="mi">1</span><span class="p">:</span>
             <span class="n">batch_for_gpt</span><span class="p">[</span><span class="s1">'observations'</span><span class="p">]</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">((</span><span class="n">obs_batch</span><span class="p">,</span> <span class="n">obs_target_batch</span><span class="p">),</span> <span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">batch_size</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">observation_shape</span><span class="p">)</span>
@@ -1465,6 +1514,9 @@
         <span class="n">batch_for_gpt</span><span class="p">[</span><span class="s1">'rewards'</span><span class="p">]</span> <span class="o">=</span> <span class="n">target_reward_categorical</span><span class="p">[:,</span> <span class="p">:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
         <span class="n">batch_for_gpt</span><span class="p">[</span><span class="s1">'mask_padding'</span><span class="p">]</span> <span class="o">=</span> <span class="n">mask_batch</span> <span class="o">==</span> <span class="mf">1.0</span>  <span class="c1"># 0 means invalid padding data</span>
         <span class="n">batch_for_gpt</span><span class="p">[</span><span class="s1">'mask_padding'</span><span class="p">]</span> <span class="o">=</span> <span class="n">batch_for_gpt</span><span class="p">[</span><span class="s1">'mask_padding'</span><span class="p">][:,</span> <span class="p">:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'learner_transition_context'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
+            <span class="n">batch_for_gpt</span><span class="p">[</span><span class="s1">'transition_mask'</span><span class="p">]</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">as_tensor</span><span class="p">(</span><span class="n">current_batch</span><span class="p">[</span><span class="mi">9</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">bool</span><span class="p">)</span>
+            <span class="n">batch_for_gpt</span><span class="p">[</span><span class="s1">'final_observation'</span><span class="p">]</span> <span class="o">=</span> <span class="n">batch_for_gpt</span><span class="p">[</span><span class="s1">'observations'</span><span class="p">][:,</span> <span class="o">-</span><span class="mi">1</span><span class="p">]</span>
         <span class="n">batch_for_gpt</span><span class="p">[</span><span class="s1">'observations'</span><span class="p">]</span> <span class="o">=</span> <span class="n">batch_for_gpt</span><span class="p">[</span><span class="s1">'observations'</span><span class="p">][:,</span> <span class="p">:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
         <span class="n">batch_for_gpt</span><span class="p">[</span><span class="s1">'ends'</span><span class="p">]</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">batch_for_gpt</span><span class="p">[</span><span class="s1">'mask_padding'</span><span class="p">]</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">,</span>
                                             <span class="n">device</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
@@ -2051,6 +2103,8 @@
             <span class="s1">'collect/epsilon'</span><span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">_collect_epsilon</span><span class="p">,</span>
             <span class="s1">'collect/mcts_temperature'</span><span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">_collect_mcts_temperature</span><span class="p">,</span>
             <span class="s1">'schedule/policy_label_eps'</span><span class="p">:</span> <span class="n">current_policy_label_eps</span><span class="p">,</span>
+            <span class="s1">'schedule/reward_label_eps'</span><span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">_reward_label_smoothing_eps</span><span class="p">,</span>
+            <span class="s1">'schedule/value_label_eps'</span><span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">_value_label_smoothing_eps</span><span class="p">,</span>
         <span class="p">})</span>
         <span class="n">return_log_dict</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">replay_log_dict</span><span class="p">)</span>
         <span class="n">return_log_dict</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_latest_replay_diagnostic_metrics</span><span class="p">)</span>
@@ -2143,6 +2197,10 @@
             <span class="n">wandb</span><span class="o">.</span><span class="n">log</span><span class="p">({</span><span class="s1">'learner_step/'</span> <span class="o">+</span> <span class="n">k</span><span class="p">:</span> <span class="n">v</span> <span class="k">for</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span> <span class="ow">in</span> <span class="n">return_log_dict</span><span class="o">.</span><span class="n">items</span><span class="p">()},</span> <span class="n">step</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">env_step</span><span class="p">)</span>
             <span class="n">wandb</span><span class="o">.</span><span class="n">log</span><span class="p">({</span><span class="s2">"learner_iter_vs_env_step"</span><span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">train_iter</span><span class="p">},</span> <span class="n">step</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">env_step</span><span class="p">)</span>
 
+        <span class="c1"># DI-engine returns a numerical zero for declared monitor variables that</span>
+        <span class="c1"># have no observations. Keep the declaration for monitor construction,</span>
+        <span class="c1"># but report only metrics actually produced by this learner update.</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_observed_learn_metric_names</span> <span class="o">=</span> <span class="nb">set</span><span class="p">(</span><span class="n">return_log_dict</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">return_log_dict</span></div>
 
 <div class="viewcode-block" id="UniZeroPolicy.monitor_weights_and_grads"><a class="viewcode-back" href="../../../api_doc/policy/index.html#lzero.policy.unizero.UniZeroPolicy.monitor_weights_and_grads">[docs]</a>    <span class="k">def</span><span class="w"> </span><span class="nf">monitor_weights_and_grads</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">model</span><span class="p">):</span>
@@ -2154,12 +2212,19 @@
                       <span class="sa">f</span><span class="s2">"Grad mean: </span><span class="si">{</span><span class="n">param</span><span class="o">.</span><span class="n">grad</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span><span class="si">:</span><span class="s2">.4f</span><span class="si">}</span><span class="s2"> | "</span>
                       <span class="sa">f</span><span class="s2">"Grad std: </span><span class="si">{</span><span class="n">param</span><span class="o">.</span><span class="n">grad</span><span class="o">.</span><span class="n">std</span><span class="p">()</span><span class="si">:</span><span class="s2">.4f</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span></div>
 
+<div class="viewcode-block" id="UniZeroPolicy._observation_pad_token_id"><a class="viewcode-back" href="../../../api_doc/policy/index.html#lzero.policy.unizero.UniZeroPolicy._observation_pad_token_id">[docs]</a>    <span class="k">def</span><span class="w"> </span><span class="nf">_observation_pad_token_id</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">model_type</span> <span class="o">==</span> <span class="s1">'conv'</span><span class="p">:</span>
+            <span class="k">return</span> <span class="o">-</span><span class="mi">1</span>
+        <span class="n">tokenizer</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_model</span><span class="o">.</span><span class="n">tokenizer</span><span class="o">.</span><span class="n">encoder</span><span class="p">,</span> <span class="s1">'tokenizer'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">tokenizer</span><span class="o">.</span><span class="n">pad_token_id</span> <span class="k">if</span> <span class="n">tokenizer</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="mi">0</span></div>
+
 <div class="viewcode-block" id="UniZeroPolicy._init_collect"><a class="viewcode-back" href="../../../api_doc/policy/index.html#lzero.policy.unizero.UniZeroPolicy._init_collect">[docs]</a>    <span class="k">def</span><span class="w"> </span><span class="nf">_init_collect</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""</span>
 <span class="sd">        Overview:</span>
 <span class="sd">            Collect mode init method. Called by ``self.__init__``. Initialize the collect model and MCTS utils.</span>
 <span class="sd">        """</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_collect_model</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_model</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">pad_token_id</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_observation_pad_token_id</span><span class="p">()</span>
         <span class="c1"># Create a configuration copy for collect MCTS and set specific simulation count</span>
         <span class="n">mcts_collect_cfg</span> <span class="o">=</span> <span class="n">copy</span><span class="o">.</span><span class="n">deepcopy</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="p">)</span>
         <span class="n">mcts_collect_cfg</span><span class="o">.</span><span class="n">num_simulations</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">collect_num_simulations</span>
@@ -2171,6 +2236,10 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">_collect_mcts_temperature</span> <span class="o">=</span> <span class="mf">1.</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_collect_epsilon</span> <span class="o">=</span> <span class="mf">0.0</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">collector_env_num</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">collector_env_num</span>
+        <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="p">,</span> <span class="s1">'restore_collect_history'</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
+            <span class="n">length</span> <span class="o">=</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_collect_model</span><span class="o">.</span><span class="n">world_model</span><span class="o">.</span><span class="n">context_length</span> <span class="o">-</span> <span class="mi">2</span><span class="p">)</span> <span class="o">//</span> <span class="mi">2</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_collect_history</span> <span class="o">=</span> <span class="p">[</span><span class="n">deque</span><span class="p">(</span><span class="n">maxlen</span><span class="o">=</span><span class="n">length</span><span class="p">)</span> <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">collector_env_num</span><span class="p">)]</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_collect_history_dirty</span> <span class="o">=</span> <span class="nb">set</span><span class="p">()</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">model_type</span> <span class="o">==</span> <span class="s1">'conv'</span><span class="p">:</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">last_batch_obs_collect</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">([</span><span class="bp">self</span><span class="o">.</span><span class="n">collector_env_num</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">observation_shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="mi">64</span><span class="p">,</span> <span class="mi">64</span><span class="p">])</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">last_batch_action_collect</span> <span class="o">=</span> <span class="p">[</span><span class="o">-</span><span class="mi">1</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">collector_env_num</span><span class="p">)]</span>
@@ -2272,12 +2341,24 @@
             <span class="n">last_obs_batch</span><span class="p">,</span> <span class="n">last_action_batch</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_select_last_infer_inputs</span><span class="p">(</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">last_batch_obs_collect</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">last_batch_action_collect</span><span class="p">,</span> <span class="n">ready_env_id</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">collector_env_num</span>
             <span class="p">)</span>
+            <span class="n">pending</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_collect_history_dirty'</span><span class="p">,</span> <span class="nb">set</span><span class="p">())</span><span class="o">.</span><span class="n">intersection</span><span class="p">(</span><span class="n">ready_env_id</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">pending</span><span class="p">:</span>
+                <span class="n">wm</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_collect_model</span><span class="o">.</span><span class="n">world_model</span>
+                <span class="c1"># Root keys depend on exact encoder bytes, including batch-dependent</span>
+                <span class="c1"># roundoff. Use the same input batch as the immediately following lookup.</span>
+                <span class="n">last_latents</span> <span class="o">=</span> <span class="n">wm</span><span class="o">.</span><span class="n">tokenizer</span><span class="o">.</span><span class="n">encode_to_obs_embeddings</span><span class="p">(</span><span class="n">last_obs_batch</span><span class="p">)</span>
+                <span class="k">for</span> <span class="n">slot</span><span class="p">,</span> <span class="n">eid</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">ready_env_id</span><span class="p">):</span>
+                    <span class="k">if</span> <span class="n">eid</span> <span class="ow">in</span> <span class="n">pending</span><span class="p">:</span>
+                        <span class="n">history</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_collect_history</span><span class="p">[</span><span class="n">eid</span><span class="p">]</span>
+                        <span class="k">if</span> <span class="n">history</span><span class="p">:</span>
+                            <span class="n">wm</span><span class="o">.</span><span class="n">restore_observed_root_cache</span><span class="p">(</span><span class="n">eid</span><span class="p">,</span> <span class="n">history</span><span class="p">,</span> <span class="n">last_latents</span><span class="p">[</span><span class="n">slot</span><span class="p">:</span><span class="n">slot</span> <span class="o">+</span> <span class="mi">1</span><span class="p">])</span>
+                        <span class="bp">self</span><span class="o">.</span><span class="n">_collect_history_dirty</span><span class="o">.</span><span class="n">discard</span><span class="p">(</span><span class="n">eid</span><span class="p">)</span>
             <span class="n">network_output</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_collect_model</span><span class="o">.</span><span class="n">initial_inference</span><span class="p">(</span>
                 <span class="n">last_obs_batch</span><span class="p">,</span> <span class="n">last_action_batch</span><span class="p">,</span> <span class="n">data</span><span class="p">,</span> <span class="n">timestep</span><span class="p">,</span> <span class="n">ready_env_id</span><span class="o">=</span><span class="n">ready_env_id</span>
             <span class="p">)</span>
             <span class="n">latent_state_roots</span><span class="p">,</span> <span class="n">reward_roots</span><span class="p">,</span> <span class="n">pred_values</span><span class="p">,</span> <span class="n">policy_logits</span> <span class="o">=</span> <span class="n">mz_network_output_unpack</span><span class="p">(</span><span class="n">network_output</span><span class="p">)</span>
 
-            <span class="n">pred_values</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">value_inverse_scalar_transform_handle</span><span class="p">(</span><span class="n">pred_values</span><span class="p">)</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">cpu</span><span class="p">()</span><span class="o">.</span><span class="n">numpy</span><span class="p">()</span>
+            <span class="n">pred_values</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_mcts_collect</span><span class="o">.</span><span class="n">value_inverse_scalar_transform_handle</span><span class="p">(</span><span class="n">pred_values</span><span class="p">)</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">cpu</span><span class="p">()</span><span class="o">.</span><span class="n">numpy</span><span class="p">()</span>
             <span class="n">latent_state_roots</span> <span class="o">=</span> <span class="n">latent_state_roots</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">cpu</span><span class="p">()</span><span class="o">.</span><span class="n">numpy</span><span class="p">()</span>
             <span class="n">policy_logits</span> <span class="o">=</span> <span class="n">policy_logits</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">cpu</span><span class="p">()</span><span class="o">.</span><span class="n">numpy</span><span class="p">()</span><span class="o">.</span><span class="n">tolist</span><span class="p">()</span>
 
@@ -2287,12 +2368,7 @@
                 <span class="n">np</span><span class="o">.</span><span class="n">random</span><span class="o">.</span><span class="n">dirichlet</span><span class="p">([</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">root_dirichlet_alpha</span><span class="p">]</span> <span class="o">*</span> <span class="nb">int</span><span class="p">(</span><span class="nb">sum</span><span class="p">(</span><span class="n">action_mask</span><span class="p">[</span><span class="n">j</span><span class="p">]))</span>
                                     <span class="p">)</span><span class="o">.</span><span class="n">astype</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span><span class="o">.</span><span class="n">tolist</span><span class="p">()</span> <span class="k">for</span> <span class="n">j</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">active_collect_env_num</span><span class="p">)</span>
             <span class="p">]</span>
-            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">mcts_ctree</span><span class="p">:</span>
-                <span class="c1"># cpp mcts_tree</span>
-                <span class="n">roots</span> <span class="o">=</span> <span class="n">MCTSCtree</span><span class="o">.</span><span class="n">roots</span><span class="p">(</span><span class="n">active_collect_env_num</span><span class="p">,</span> <span class="n">legal_actions</span><span class="p">)</span>
-            <span class="k">else</span><span class="p">:</span>
-                <span class="c1"># python mcts_tree</span>
-                <span class="n">roots</span> <span class="o">=</span> <span class="n">MCTSPtree</span><span class="o">.</span><span class="n">roots</span><span class="p">(</span><span class="n">active_collect_env_num</span><span class="p">,</span> <span class="n">legal_actions</span><span class="p">)</span>
+            <span class="n">roots</span> <span class="o">=</span> <span class="n">MCTSCtree</span><span class="o">.</span><span class="n">roots</span><span class="p">(</span><span class="n">active_collect_env_num</span><span class="p">,</span> <span class="n">legal_actions</span><span class="p">)</span>
 
             <span class="n">roots</span><span class="o">.</span><span class="n">prepare</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">root_noise_weight</span><span class="p">,</span> <span class="n">noises</span><span class="p">,</span> <span class="n">reward_roots</span><span class="p">,</span> <span class="n">policy_logits</span><span class="p">,</span> <span class="n">to_play</span><span class="p">)</span>
 
@@ -2356,6 +2432,9 @@
                 <span class="p">}</span>
                 <span class="n">batch_action</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">action</span><span class="p">)</span>
 
+            <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_collect_history'</span><span class="p">):</span>
+                <span class="k">for</span> <span class="n">slot</span><span class="p">,</span> <span class="n">eid</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">ready_env_id</span><span class="p">):</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_collect_history</span><span class="p">[</span><span class="n">eid</span><span class="p">]</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">data</span><span class="p">[</span><span class="n">slot</span><span class="p">:</span><span class="n">slot</span> <span class="o">+</span> <span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">clone</span><span class="p">(),</span> <span class="n">batch_action</span><span class="p">[</span><span class="n">slot</span><span class="p">],</span> <span class="nb">int</span><span class="p">(</span><span class="n">timestep</span><span class="p">[</span><span class="n">slot</span><span class="p">])))</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_update_last_infer_inputs</span><span class="p">(</span>
                 <span class="s1">'last_batch_obs_collect'</span><span class="p">,</span> <span class="s1">'last_batch_action_collect'</span><span class="p">,</span>
                 <span class="n">data</span><span class="p">,</span> <span class="n">batch_action</span><span class="p">,</span> <span class="n">ready_env_id</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">collector_env_num</span>
@@ -2381,11 +2460,12 @@
 <span class="sd">            Evaluate mode init method. Called by ``self.__init__``. Initialize the eval model and MCTS utils.</span>
 <span class="sd">        """</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_eval_model</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_model</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">pad_token_id</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_observation_pad_token_id</span><span class="p">()</span>
 
         <span class="c1"># Create a configuration copy for eval MCTS and set specific simulation count</span>
         <span class="n">mcts_eval_cfg</span> <span class="o">=</span> <span class="n">copy</span><span class="o">.</span><span class="n">deepcopy</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="p">)</span>
         <span class="n">mcts_eval_cfg</span><span class="o">.</span><span class="n">num_simulations</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">eval_num_simulations</span>
-        <span class="n">mcts_eval_cfg</span><span class="o">.</span><span class="n">deterministic</span> <span class="o">=</span> <span class="kc">True</span>
+        <span class="n">mcts_eval_cfg</span><span class="o">.</span><span class="n">deterministic</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="p">,</span> <span class="s1">'eval_mcts_deterministic'</span><span class="p">,</span> <span class="kc">True</span><span class="p">)</span>
 
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">mcts_ctree</span><span class="p">:</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_mcts_eval</span> <span class="o">=</span> <span class="n">MCTSCtree</span><span class="p">(</span><span class="n">mcts_eval_cfg</span><span class="p">)</span>
@@ -2396,7 +2476,7 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">evaluator_env_num</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">evaluator_env_num</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_eval_cache_env_offset</span> <span class="o">=</span> <span class="n">resolve_eval_cache_env_offset</span><span class="p">(</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_eval_model</span><span class="o">.</span><span class="n">world_model</span><span class="o">.</span><span class="n">env_num</span><span class="p">,</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">collector_env_num</span><span class="p">,</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">collector_env_num</span><span class="p">,</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">evaluator_env_num</span><span class="p">,</span>
             <span class="nb">bool</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="p">,</span> <span class="s1">'isolate_eval_cache'</span><span class="p">,</span> <span class="kc">False</span><span class="p">)),</span>
         <span class="p">)</span>
@@ -2452,17 +2532,12 @@
             <span class="n">latent_state_roots</span><span class="p">,</span> <span class="n">reward_roots</span><span class="p">,</span> <span class="n">pred_values</span><span class="p">,</span> <span class="n">policy_logits</span> <span class="o">=</span> <span class="n">mz_network_output_unpack</span><span class="p">(</span><span class="n">network_output</span><span class="p">)</span>
 
             <span class="c1"># if not in training, obtain the scalars of the value/reward</span>
-            <span class="n">pred_values</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">value_inverse_scalar_transform_handle</span><span class="p">(</span><span class="n">pred_values</span><span class="p">)</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">cpu</span><span class="p">()</span><span class="o">.</span><span class="n">numpy</span><span class="p">()</span>  <span class="c1"># shape（B, 1）</span>
+            <span class="n">pred_values</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_mcts_eval</span><span class="o">.</span><span class="n">value_inverse_scalar_transform_handle</span><span class="p">(</span><span class="n">pred_values</span><span class="p">)</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">cpu</span><span class="p">()</span><span class="o">.</span><span class="n">numpy</span><span class="p">()</span>
             <span class="n">latent_state_roots</span> <span class="o">=</span> <span class="n">latent_state_roots</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">cpu</span><span class="p">()</span><span class="o">.</span><span class="n">numpy</span><span class="p">()</span>
             <span class="n">policy_logits</span> <span class="o">=</span> <span class="n">policy_logits</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">cpu</span><span class="p">()</span><span class="o">.</span><span class="n">numpy</span><span class="p">()</span><span class="o">.</span><span class="n">tolist</span><span class="p">()</span>  <span class="c1"># list shape（B, A）</span>
 
             <span class="n">legal_actions</span> <span class="o">=</span> <span class="p">[</span><span class="n">np</span><span class="o">.</span><span class="n">nonzero</span><span class="p">(</span><span class="n">action_mask</span><span class="p">[</span><span class="n">j</span><span class="p">])[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">tolist</span><span class="p">()</span> <span class="k">for</span> <span class="n">j</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">active_eval_env_num</span><span class="p">)]</span>
-            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">mcts_ctree</span><span class="p">:</span>
-                <span class="c1"># cpp mcts_tree</span>
-                <span class="n">roots</span> <span class="o">=</span> <span class="n">MCTSCtree</span><span class="o">.</span><span class="n">roots</span><span class="p">(</span><span class="n">active_eval_env_num</span><span class="p">,</span> <span class="n">legal_actions</span><span class="p">)</span>
-            <span class="k">else</span><span class="p">:</span>
-                <span class="c1"># python mcts_tree</span>
-                <span class="n">roots</span> <span class="o">=</span> <span class="n">MCTSPtree</span><span class="o">.</span><span class="n">roots</span><span class="p">(</span><span class="n">active_eval_env_num</span><span class="p">,</span> <span class="n">legal_actions</span><span class="p">)</span>
+            <span class="n">roots</span> <span class="o">=</span> <span class="n">MCTSCtree</span><span class="o">.</span><span class="n">roots</span><span class="p">(</span><span class="n">active_eval_env_num</span><span class="p">,</span> <span class="n">legal_actions</span><span class="p">)</span>
             <span class="n">roots</span><span class="o">.</span><span class="n">prepare_no_noise</span><span class="p">(</span><span class="n">reward_roots</span><span class="p">,</span> <span class="n">policy_logits</span><span class="p">,</span> <span class="n">to_play</span><span class="p">)</span>
             <span class="n">next_latent_state_with_env</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_mcts_eval</span><span class="o">.</span><span class="n">search</span><span class="p">(</span><span class="n">roots</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_eval_model</span><span class="p">,</span> <span class="n">latent_state_roots</span><span class="p">,</span> <span class="n">to_play</span><span class="p">,</span> <span class="n">timestep</span><span class="p">)</span>
 
@@ -2587,6 +2662,10 @@
             <span class="n">env_ids_to_reset</span> <span class="o">=</span> <span class="kc">None</span>
 
         <span class="k">if</span> <span class="n">reset_init_data</span><span class="p">:</span>
+            <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_collect_history'</span><span class="p">):</span>
+                <span class="k">for</span> <span class="n">eid</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">collector_env_num</span><span class="p">)</span> <span class="k">if</span> <span class="n">env_ids_to_reset</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">env_ids_to_reset</span><span class="p">:</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_collect_history</span><span class="p">[</span><span class="n">eid</span><span class="p">]</span><span class="o">.</span><span class="n">clear</span><span class="p">()</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_collect_history_dirty</span><span class="o">.</span><span class="n">discard</span><span class="p">(</span><span class="n">eid</span><span class="p">)</span>
             <span class="k">if</span> <span class="n">env_ids_to_reset</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">last_batch_obs_collect</span> <span class="o">=</span> <span class="n">initialize_pad_batch</span><span class="p">(</span>
                     <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">observation_shape</span><span class="p">,</span>
@@ -2636,6 +2715,8 @@
         <span class="k">if</span> <span class="n">envs_to_clear</span><span class="p">:</span>
             <span class="n">world_model</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_collect_model</span><span class="o">.</span><span class="n">world_model</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_clear_env_root_caches</span><span class="p">(</span><span class="n">world_model</span><span class="p">,</span> <span class="n">envs_to_clear</span><span class="p">,</span> <span class="s1">'Collector interval'</span><span class="p">)</span>
+            <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_collect_history_dirty'</span><span class="p">):</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_collect_history_dirty</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">envs_to_clear</span><span class="p">)</span>
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">empty_cuda_cache_on_cache_reset</span> <span class="ow">and</span> <span class="n">torch</span><span class="o">.</span><span class="n">cuda</span><span class="o">.</span><span class="n">is_available</span><span class="p">():</span>
                 <span class="n">torch</span><span class="o">.</span><span class="n">cuda</span><span class="o">.</span><span class="n">empty_cache</span><span class="p">()</span></div>
 
@@ -2831,6 +2912,8 @@
 
             <span class="c1"># ==================== Training Configuration ====================</span>
             <span class="s1">'current_policy_label_eps'</span><span class="p">,</span>
+            <span class="s1">'schedule/reward_label_eps'</span><span class="p">,</span>
+            <span class="s1">'schedule/value_label_eps'</span><span class="p">,</span>
             <span class="s1">'adaptive_alpha'</span><span class="p">,</span>
             <span class="s1">'adaptive_target_entropy_ratio'</span><span class="p">,</span>
             <span class="s1">'alpha_loss'</span><span class="p">,</span>
@@ -2983,8 +3066,15 @@
             <span class="n">base_vars</span> <span class="o">+</span> <span class="n">norm_vars</span> <span class="o">+</span> <span class="n">head_clip_vars</span> <span class="o">+</span> <span class="n">enhanced_policy_vars</span>
             <span class="o">+</span> <span class="n">stability_vars</span> <span class="o">+</span> <span class="n">gradient_component_vars</span> <span class="o">+</span> <span class="n">core_metric_vars</span>
         <span class="p">)</span>
+        <span class="c1"># Explicit whitelist entries may name measured metrics absent from the</span>
+        <span class="c1"># legacy declaration (e.g. loss/obs or schedule/policy_label_eps).</span>
+        <span class="k">if</span> <span class="bp">self</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="nb">hasattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_cfg'</span><span class="p">):</span>
+            <span class="n">all_vars</span> <span class="o">+=</span> <span class="nb">list</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="p">,</span> <span class="s1">'tb_metric_filter'</span><span class="p">,</span> <span class="p">{}))</span>
         <span class="c1"># Preserve order while removing aliases that already occur in the legacy surface.</span>
         <span class="n">all_vars</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="nb">dict</span><span class="o">.</span><span class="n">fromkeys</span><span class="p">(</span><span class="n">all_vars</span><span class="p">))</span>
+        <span class="n">observed</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_observed_learn_metric_names'</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">observed</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">all_vars</span> <span class="o">=</span> <span class="p">[</span><span class="n">name</span> <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">all_vars</span> <span class="k">if</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">observed</span><span class="p">]</span>
         <span class="k">if</span> <span class="bp">self</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="p">(</span>
                 <span class="ow">not</span> <span class="nb">hasattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="p">,</span> <span class="s1">'log_metric'</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="nb">hasattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="p">,</span> <span class="s1">'tb_metric_filter'</span><span class="p">)</span>
         <span class="p">):</span>
@@ -3056,6 +3146,8 @@
 <span class="sd">            Overview:</span>
 <span class="sd">            Clear the caches and precompute positional embedding matrices in the model.</span>
 <span class="sd">        """</span>
+        <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s1">'_collect_history'</span><span class="p">):</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_collect_history_dirty</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">i</span> <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">history</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_collect_history</span><span class="p">)</span> <span class="k">if</span> <span class="n">history</span><span class="p">)</span>
         <span class="n">models</span> <span class="o">=</span> <span class="p">[]</span>
         <span class="k">for</span> <span class="n">attr</span> <span class="ow">in</span> <span class="p">(</span><span class="s1">'_learn_model'</span><span class="p">,</span> <span class="s1">'_collect_model'</span><span class="p">,</span> <span class="s1">'_eval_model'</span><span class="p">,</span> <span class="s1">'_target_model'</span><span class="p">):</span>
             <span class="n">model</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">attr</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
