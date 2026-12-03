@@ -17,6 +17,7 @@ from ditk import logging
 from easydict import EasyDict
 from lzero.mcts.buffer.game_segment import GameSegment
 from lzero.mcts.utils import prepare_observation
+from lzero.worker.return_metrics import explicit_return_metrics
 import threading
 
 
@@ -385,8 +386,11 @@ class MuZeroEvaluator(ISerialEvaluator):
                         if episode_timestep.done:
                             self._policy.reset([env_id])
                             episode_info = episode_timestep.info
-                            reward = episode_info['score'] if 'score' in episode_info else episode_info['eval_episode_return']
-                            saved_info = {'eval_episode_return': reward}
+                            if 'episode_return_is_life' in episode_info:
+                                reward = episode_info['eval_episode_return']
+                            else:
+                                reward = episode_info['score'] if 'score' in episode_info else episode_info['eval_episode_return']
+                            saved_info = {'eval_episode_return': reward, **explicit_return_metrics(episode_info)}
                             if 'episode_info' in episode_timestep.info:
                                 saved_info.update(episode_timestep.info['episode_info'])
                             eval_monitor.update_info(env_id, saved_info)

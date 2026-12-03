@@ -3,7 +3,7 @@
 # LightZero
 
 <div align="center">
-    <img width="1000px" height="auto" src="https://github.com/opendilab/LightZero/blob/main/LightZero.png"></a>
+    <img width="1000" src="docs/source/_static/LightZero.png" alt="LightZero">
 </div>
 
 ---
@@ -25,18 +25,19 @@
 [![GitHub issues](https://img.shields.io/github/issues/opendilab/LightZero)](https://github.com/opendilab/LightZero/issues)
 [![GitHub pulls](https://img.shields.io/github/issues-pr/opendilab/LightZero)](https://github.com/opendilab/LightZero/pulls)
 [![Contributors](https://img.shields.io/github/contributors/opendilab/LightZero)](https://github.com/opendilab/LightZero/graphs/contributors)
-[![GitHub license](https://img.shields.io/github/license/opendilab/LightZero)](https://github.com/opendilab/LightZero/blob/master/LICENSE)
+[![GitHub license](https://img.shields.io/github/license/opendilab/LightZero)](LICENSE)
 [![discord badge](https://dcbadge.vercel.app/api/server/dkZS2JF56X?style=flat)](https://discord.gg/dkZS2JF56X)
 
-Updated on 2026.03.11 LightZero-v0.2.0
+Last updated December 3, 2026 · LightZero v0.3.0
 
 
 > LightZero is a lightweight, efficient, and easy-to-understand open-source algorithm toolkit that combines Monte Carlo Tree Search (MCTS) and Deep Reinforcement Learning (RL).
 
-English | [简体中文(Simplified Chinese)](https://github.com/opendilab/LightZero/blob/main/README.zh.md) | [Documentation](https://opendilab.github.io/LightZero) | [LightZero Paper](https://arxiv.org/abs/2310.08348) | [UniZero Paper](https://openreview.net/forum?id=Gl6dF9soQo) | [ReZero Paper](https://openreview.net/forum?id=F9Y7j3AJTu) | [🔥ScaleZero Paper](https://arxiv.org/abs/2509.07945)
+English | [简体中文 (Simplified Chinese)](README.zh.md) | [Documentation](https://opendilab.github.io/LightZero) | [Environment Zoo](zoo/README.md) | [LightZero Paper](https://arxiv.org/abs/2310.08348) | [UniZero Paper](https://openreview.net/forum?id=Gl6dF9soQo) | [ReZero Paper](https://openreview.net/forum?id=F9Y7j3AJTu) | [🔥ScaleZero Paper](https://arxiv.org/abs/2509.07945)
 
 ## News
 
+- [2026.12] Fixed known bugs affecting long-run UniZero Atari training performance and added parallel search within MCTS trees.
 - [2026.02] 🔥 The ScaleZero paper has been accepted as a conference paper at ICLR 2026: [One Model for All Tasks: Leveraging Efficient World Models in Multi-Task Planning](https://arxiv.org/abs/2509.07945).
 - [2025.08] The [ReZero paper](https://openreview.net/forum?id=F9Y7j3AJTu) has been accepted by the CoRL 2025 RemembeRL workshop.
 - [2025.06] The [UniZero paper](https://openreview.net/forum?id=Gl6dF9soQo) has been accepted by Transactions on Machine Learning Research (TMLR 2025).
@@ -59,9 +60,9 @@ The following is an overview of the historical evolution of the Monte Carlo Tree
 - Efficient.
 - Easy-to-understand.
 
-For further details, please refer to [Features](#features), [Framework Structure](#framework-structure) and [Integrated Algorithms](#integrated-algorithms).
+For further details, see [Features](#-features), [Framework Structure](#-framework-structure), and [Integrated Algorithms](#-integrated-algorithms).
 
-**LightZero** aims to **promote the standardization of the MCTS+RL algorithm family to accelerate related research and applications**. A performance comparison of all implemented algorithms under a unified framework is presented in the [Benchmark](#benchmark).
+**LightZero** aims to **promote the standardization of the MCTS+RL algorithm family to accelerate related research and applications**. The repository includes published benchmark results and example configurations. [Benchmarks](#-benchmark) · [Environment Zoo](zoo/README.md)
 
 ### Outline
 
@@ -100,11 +101,11 @@ For further details, please refer to [Features](#features), [Framework Structure
 
 ### 💥 Features
 
-**Lightweight**: LightZero integrates multiple MCTS algorithm families and can solve decision-making problems with various attributes in a lightweight framework. The algorithms and environments LightZero implemented can be found [here](#integrated-algorithms).
+**Lightweight**. LightZero integrates multiple MCTS algorithm families behind shared training and evaluation components. [Algorithms](#-integrated-algorithms) · [Environments](zoo/README.md)
 
-**Efficient**: LightZero uses mixed heterogeneous computing programming to improve computational efficiency for the most time-consuming part of MCTS algorithms.
+**Efficient**. C++ tree search works with PyTorch model inference. UniZero can batch edge predictions within a tree during Atari search.
 
-**Easy-to-understand**: LightZero provides detailed documentation and algorithm framework diagrams for all integrated algorithms to help users understand the algorithm's core and compare the differences and similarities between algorithms under the same paradigm. LightZero also provides function call graphs and network structure diagrams for algorithm code implementation, making it easier for users to locate critical code. All the documentation can be found [here](#paper-notes).
+**Easy to understand**. Tutorials and source configurations show how each example connects the environment, policy, and search. [Documentation](#-documentation) · [Paper notes](#paper-notes)
 
 ### 🧩 Framework Structure
 
@@ -134,128 +135,70 @@ The above picture is the framework pipeline of LightZero. We briefly introduce t
 For the file structure of LightZero, please refer to [lightzero_file_structure](https://github.com/opendilab/LightZero/blob/main/assets/lightzero_file_structure.svg).
 
 ### 🎁 Integrated Algorithms
-LightZero is a library with a [PyTorch](https://pytorch.org/) implementation of MCTS algorithms (sometimes combined with cython and cpp), including:
-- [AlphaZero](https://www.science.org/doi/10.1126/science.aar6404)
-- [MuZero](https://arxiv.org/abs/1911.08265)
-- [Sampled MuZero](https://arxiv.org/abs/2104.06303)
-- [Stochastic MuZero](https://openreview.net/pdf?id=X6D9bAHhBQ1)
-- [EfficientZero](https://arxiv.org/abs/2111.00210)
-- [Gumbel MuZero](https://openreview.net/pdf?id=bERaNdoegnO&)
-- [ReZero](https://arxiv.org/abs/2404.16364)
-- [UniZero](https://arxiv.org/abs/2406.10667)
 
-The environments and algorithms currently supported by LightZero are shown in the table below:
+| Family | Implementations | Example configuration |
+| --- | --- | --- |
+| AlphaZero | [AlphaZero](https://www.science.org/doi/10.1126/science.aat6404) · [Sampled AlphaZero](lzero/policy/sampled_alphazero.py) · [Gumbel AlphaZero](lzero/policy/gumbel_alphazero.py) | [Gomoku](zoo/board_games/gomoku/config/) |
+| MuZero | [MuZero](https://arxiv.org/abs/1911.08265) · [Sampled MuZero](https://arxiv.org/abs/2104.06303) · [Stochastic MuZero](https://openreview.net/forum?id=X6D9bAHhBQ1) · [Gumbel MuZero](https://openreview.net/forum?id=bERaNdoegnO) | [CartPole](zoo/classic_control/cartpole/config/cartpole_muzero_config.py) · [2048](zoo/game_2048/config/stochastic_muzero_2048_config.py) |
+| EfficientZero | [EfficientZero](https://arxiv.org/abs/2111.00210) · [Sampled EfficientZero](lzero/policy/sampled_efficientzero.py) | [Atari](zoo/atari/config/atari_efficientzero_config.py) · [MuJoCo](zoo/mujoco/config/mujoco_sampled_efficientzero_config.py) |
+| ReZero | [ReZero reanalysis](https://arxiv.org/abs/2404.16364) with MuZero or EfficientZero | [Atari](zoo/atari/config/atari_rezero_mz_config.py) |
+| UniZero | [UniZero](https://arxiv.org/abs/2406.10667) · [Sampled UniZero](lzero/policy/sampled_unizero.py) · [UniZero + PPO](docs/source/tutorials/algos/unizero_ppo.md) | [Atari](zoo/atari/config/atari_unizero_segment_config.py) · [DeepMind Control](zoo/dmc2gym/config/dmc2gym_state_suz_config.py) |
+| PriorZero | [World-model planning with language or vision-language model priors](zoo/priorzero/README.md) | [Jericho](zoo/priorzero/configs/jericho_priorzero_ddp_config.py) · [LunarLander](zoo/priorzero/configs/lunarlander_priorzero_vl_ddp_config.py) |
 
-
-| Env./Algo.             | AlphaZero | MuZero | Sampled MuZero | EfficientZero | Sampled EfficientZero | Gumbel MuZero | Stochastic MuZero | UniZero | Sampled UniZero | ReZero |
-|------------------------| -------- | ---- |---------------| ---------- | ------------------ | ------------- | ---------------- | ------- | --- | ------ |
-| TicTacToe              | ✔        | ✔    | 🔒            | 🔒         | 🔒                | ✔             | 🔒               | ✔      | 🔒   | 🔒     |
-| Gomoku                 | ✔        | ✔    | 🔒            | 🔒         | 🔒                | ✔             | 🔒               | ✔      | 🔒   | ✔      |
-| Connect4               | ✔        | ✔    | 🔒            | 🔒         | 🔒                | 🔒             | 🔒               | ✔      | 🔒   | ✔      |
-| 2048                   | ---      | ✔    | 🔒            | 🔒         | 🔒                | 🔒             | ✔               | ✔      | 🔒   | 🔒     |
-| Chess                  | 🔒        | 🔒   | 🔒            | 🔒         | 🔒                | 🔒             | 🔒               | 🔒      | 🔒  | 🔒     |
-| Go                     | 🔒        | 🔒   | 🔒            | 🔒         | 🔒                | 🔒             | 🔒               | 🔒      | 🔒  | 🔒     |
-| CartPole               | ---      | ✔    | 🔒            | ✔          | ✔                 | ✔             | ✔               | ✔      | 🔒   | ✔      |
-| Pendulum               | ---      | ✔    | ✔             | ✔          | ✔                 | ✔             | ✔               | 🔒      | ✔  | 🔒     |
-| LunarLander            | ---      | ✔    | ✔             | ✔          | ✔                 | ✔             | ✔               | ✔      | ✔  | 🔒     |
-| BipedalWalker          | ---      | ✔    | ✔             | ✔          | ✔                 | ✔             | 🔒               | 🔒      | ✔  | 🔒     |
-| Atari                  | ---      | ✔    | 🔒            | ✔          | ✔                 | ✔             | ✔               | ✔      | 🔒   | ✔      |
-| DeepMind Control       | ---      | ---     | ✔            | ---            | ✔                 | 🔒             | 🔒               | 🔒      | ✔  | 🔒     |
-| MuJoCo                 | ---      | ✔    | 🔒            | ✔          | ✔                 | 🔒             | 🔒               | 🔒      | 🔒  | 🔒     |
-| MiniGrid               | ---      | ✔    | 🔒            | ✔          | ✔                 | 🔒             | 🔒               | ✔      | 🔒   | 🔒     |
-| Bsuite                 | ---      | ✔    | 🔒            | ✔          | ✔                 | 🔒             | 🔒               | ✔      | 🔒   | 🔒     |
-| Memory                 | ---      | ✔    | 🔒              | ✔          | ✔                 | 🔒             | 🔒               | ✔      | 🔒   | 🔒     |
-| SumToThree (billiards) | ---      | 🔒   | 🔒            | 🔒         | ✔                 | 🔒             | 🔒               | 🔒      | 🔒  | 🔒     |
-| MetaDrive     | ---      | 🔒     | 🔒      | 🔒  | ✔               | 🔒         | 🔒           | 🔒  | 🔒 |🔒             |
-
-
-<sup>(1): "✔" means that the corresponding item is finished and well-tested.</sup>
-
-<sup>(2): "🔒" means that the corresponding item is in the waiting-list (Work In Progress).</sup>
-
-<sup>(3): "---" means that this algorithm doesn't support this environment.</sup>
-
+Browse the available environments, action spaces, and setup guides in the [Environment Zoo](zoo/README.md).
 
 ## ⚙️ Installation
 
-You can install the latest LightZero in development from the GitHub source codes with the following command:
+Use Python 3.11 or 3.12 with a C++ compiler and Python development headers. The Linux training CI covers Gymnasium with NumPy 1.26 and 2.x. [Compatibility matrix](docs/numpy_training_compatibility.md)
+
+Install from the current source tree.
 
 ```bash
 git clone https://github.com/opendilab/LightZero.git
 cd LightZero
-pip3 install -e .
+python -m pip install -e .
 ```
 
-Kindly note that LightZero currently supports compilation only on `Linux` and `macOS` platforms.
-We are actively working towards extending this support to the `Windows` platform. 
-Your patience during this transition is greatly appreciated.
+Additional simulators and text environments may require separate dependencies. [Environment setup guides](zoo/README.md)
 
 ### Installation with Docker
 
-We also provide a Dockerfile that sets up an environment with all dependencies needed to run the LightZero library. This Docker image is based on Ubuntu 20.04 and installs Python 3.8, along with other necessary tools and libraries.
-Here's how to use our Dockerfile to build a Docker image, run a container from this image, and execute LightZero code inside the container.
-1. **Download the Dockerfile**: The Dockerfile is located in the root directory of the LightZero repository. Download this [file](https://github.com/opendilab/LightZero/blob/main/Dockerfile) to your local machine.
-2. **Prepare the build context**: Create a new empty directory on your local machine, move the Dockerfile into this directory, and navigate into this directory. This step helps to avoid sending unnecessary files to the Docker daemon during the build process.
-    ```bash
-    mkdir lightzero-docker
-    mv Dockerfile lightzero-docker/
-    cd lightzero-docker/
-    ```
-3. **Build the Docker image**: Use the following command to build the Docker image. This command should be run from inside the directory that contains the Dockerfile.
-    ```bash
-    docker build -t ubuntu-py38-lz:latest -f ./Dockerfile .
-    ```
-4. **Run a container from the image**: Use the following command to start a container from the image in interactive mode with a Bash shell.
-    ```bash
-    docker run -dit --rm ubuntu-py38-lz:latest /bin/bash
-    ```
-5. **Execute LightZero code inside the container**: Once you're inside the container, you can run the example Python script with the following command:
-    ```bash
-    python ./LightZero/zoo/classic_control/cartpole/config/cartpole_muzero_config.py
-    ```
+From the checkout, start a Python 3.11 container with the source mounted.
 
-[comment]: <> (- [AlphaGo Zero]&#40;https://www.nature.com/articles/nature24270&#41; )
+```bash
+docker run --rm -it -v "$PWD:/workspace" -w /workspace python:3.11-bookworm bash
+```
+
+Inside the container, install and run an example.
+
+```bash
+apt-get update && apt-get install -y g++ git swig
+python -m pip install -e .
+python -m zoo.classic_control.cartpole.config.cartpole_muzero_config
+```
 
 ## 🚀 Quick Start
 
-Train a MuZero agent to play [CartPole](https://gymnasium.farama.org/environments/classic_control/cart_pole/):
+Run these examples from the repository root.
 
-```bash
-cd LightZero
-python3 -u zoo/classic_control/cartpole/config/cartpole_muzero_config.py
-```
+| Task | Command |
+| --- | --- |
+| CartPole with MuZero | `python -m zoo.classic_control.cartpole.config.cartpole_muzero_config` |
+| Pong with MuZero | `python -m zoo.atari.config.atari_muzero_segment_config --env ALE/Pong-v5` |
+| Tic-Tac-Toe with MuZero | `python -m zoo.board_games.tictactoe.config.tictactoe_muzero_bot_mode_config` |
+| Pong with UniZero | `python -m zoo.atari.config.atari_unizero_segment_config --env ALE/Pong-v5` |
 
-Train a MuZero agent to play [Pong](https://gymnasium.farama.org/environments/atari/pong/):
-
-```bash
-cd LightZero
-python3 -u zoo/atari/config/atari_muzero_segment_config.py
-```
-
-Train an experimental Ray async MuZero agent to play [Pong](https://gymnasium.farama.org/environments/atari/pong/):
-
-```bash
-cd LightZero
-python3 -u zoo/atari/config/atari_muzero_segment_async_config.py
-```
-
-Train a MuZero agent to play [TicTacToe](https://en.wikipedia.org/wiki/Tic-tac-toe):
-
-```bash
-cd LightZero
-python3 -u zoo/board_games/tictactoe/config/tictactoe_muzero_bot_mode_config.py
-```
-
-Train a UniZero agent to play [Pong](https://gymnasium.farama.org/environments/atari/pong/):
-
-```bash
-cd LightZero
-python3 -u zoo/atari/config/atari_unizero_segment_config.py
-```
+The Atari UniZero entry also supports MsPacman, checkpoint resume, and optional batched search.
 
 ### Experimental Async Segment Training
 
-The Atari segment async pipeline uses Ray collector/evaluator actors while keeping the learner and replay buffer in the driver process. It supports MuZero-family segment policies and UniZero segment policies through the explicit `--async-pipeline` config flag. In a same-window Pong MuZero rjob comparison (2026-07-02, 2 collector actors, ~6.2 h wall-clock), async collected 809.5k env steps (≈36.3 env steps/s) versus 499.8k env steps (≈22.4 env steps/s) for the synchronous baseline — about 1.6× end-to-end throughput, with eval rewards statistically comparable at this early training stage. For design details and UniZero differences, see [Async Pipeline](docs/source/tutorials/algos/async_pipeline_muzero_unizero.md) and [中文说明](docs/source/tutorials/algos/async_pipeline_muzero_unizero_zh.md).
+With Ray installed, use `--async-pipeline` to run collection and evaluation in separate actors. The learner and replay buffer run in the driver.
+
+```bash
+python -m zoo.atari.config.atari_muzero_segment_async_config --env ALE/Pong-v5 --async-pipeline
+```
+
+A July 2026 Pong MuZero comparison with two collector actors collected 809.5k versus 499.8k environment steps in the same 6.2-hour window. The guide covers the protocol and the UniZero variant. [Async Segment Pipeline](docs/source/tutorials/algos/async_pipeline_muzero_unizero.md) · [中文说明](docs/source/tutorials/algos/async_pipeline_muzero_unizero_zh.md)
 
 ## 📚 Documentation
 
@@ -263,12 +206,14 @@ The LightZero documentation can be found [here](https://opendilab.github.io/Ligh
 
 For those interested in customizing environments and algorithms, we provide relevant guides:
 
-- [Customize Environments](https://github.com/opendilab/LightZero/blob/main/docs/source//tutorials/envs/customize_envs.md)
-- [Customize Algorithms](https://github.com/opendilab/LightZero/blob/main/docs/source//tutorials/algos/customize_algos.md)
-- [How to Set Configuration Files?](https://github.com/opendilab/LightZero/blob/main/docs/source//tutorials/config/config.md)
-- [Logging and Monitoring System](https://github.com/opendilab/LightZero/blob/main/docs/source//tutorials/logs/logs.md)
-- [Loss Landscape Visualization](https://github.com/opendilab/LightZero/blob/main/lzero/loss_landscape/README.md)
+- [Environment Zoo](zoo/README.md)
+- [Customize Environments](docs/source/tutorials/envs/customize_envs.md)
+- [Customize Algorithms](docs/source/tutorials/algos/customize_algos.md)
+- [Configuration Guide](docs/source/tutorials/config/config.md)
+- [Logging and Monitoring System](docs/source/tutorials/logs/logs.md)
+- [Loss Landscape Visualization](lzero/loss_landscape/README.md)
 - [MuZero / UniZero Async Segment Pipeline](docs/source/tutorials/algos/async_pipeline_muzero_unizero.md)
+- [UniZero + PPO](docs/source/tutorials/algos/unizero_ppo.md)
 
 Should you have any questions, feel free to contact us for support.
 
@@ -276,11 +221,10 @@ Should you have any questions, feel free to contact us for support.
 
 <details><summary>Click to expand</summary>
 
-- Below are the benchmark results of [AlphaZero](https://github.com/opendilab/LightZero/blob/main/lzero/policy/alphazero.py) and [MuZero](https://github.com/opendilab/LightZero/blob/main/lzero/policy/muzero.py) on three board games: [TicTacToe](https://github.com/opendilab/LightZero/blob/main/zoo/board_games/tictactoe/envs/tictactoe_env.py), [Connect4](https://github.com/opendilab/LightZero/blob/main/zoo/board_games/connect4/envs/connect4_env.py), [Gomoku](https://github.com/opendilab/LightZero/blob/main/zoo/board_games/gomoku/envs/gomoku_env.py).
+- These AlphaZero and MuZero curves show bot-mode training on Tic-Tac-Toe and Gomoku. [Tic-Tac-Toe](zoo/board_games/tictactoe/) · [Gomoku](zoo/board_games/gomoku/)
 <p align="center">
-  <img src="assets/benchmark/main/tictactoe_bot-mode_main.png" alt="tictactoe_bot-mode_main" width="30%" height="auto" style="margin: 0 1%;">
-  <img src="assets/benchmark/main/gomoku_bot-mode_main.png" alt="connect4_bot-mode_main" width="30%" height="auto" style="margin: 0 1%;">
-  <img src="assets/benchmark/main/gomoku_bot-mode_main.png" alt="gomoku_bot-mode_main" width="30%" height="auto" style="margin: 0 1%;">
+  <img src="assets/benchmark/main/tictactoe_bot-mode_main.png" alt="Tic-Tac-Toe bot-mode benchmark" width="35%">
+  <img src="assets/benchmark/main/gomoku_bot-mode_main.png" alt="Gomoku bot-mode benchmark" width="35%">
 </p>
 
 - Below are the benchmark results of [MuZero](https://github.com/opendilab/LightZero/blob/main/lzero/policy/muzero.py), [MuZero w/ SSL](https://github.com/opendilab/LightZero/blob/main/lzero/policy/muzero.py) , [EfficientZero](https://github.com/opendilab/LightZero/blob/main/lzero/policy/efficientzero.py) and [Sampled EfficientZero](https://github.com/opendilab/LightZero/blob/main/lzero/policy/sampled_efficientzero.py) on three discrete action space games in [Atari](https://github.com/opendilab/LightZero/blob/main/zoo/atari/envs/atari_lightzero_env.py).
@@ -306,7 +250,7 @@ and two MuJoCo continuous action space games: [Hopper-v3](https://github.com/ope
   <img src="assets/benchmark/main/walker2d_main.png" alt="walker2d_main" width="31.5%" height="auto" style="margin: 0 1%;">
 </p>
 
-- Below are the benchmark results of [GumbelMuZero](https://github.com/opendilab/LightZero/blob/main/lzero/policy/gumbel_muzero.py) and [MuZero](https://github.com/opendilab/LightZero/blob/main/lzero/policy/muzero.py) (under different simulation cost) on four environments: [PongNoFrameskip-v4](https://github.com/opendilab/LightZero/blob/main/zoo/atari/envs/atari_lightzero_env.py), [MsPacmanNoFrameskip-v4]((https://github.com/opendilab/LightZero/blob/main/zoo/atari/envs/atari_lightzero_env.py)), [Gomoku](https://github.com/opendilab/LightZero/blob/main/zoo/board_games/gomoku/envs/gomoku_env.py), and [LunarLanderContinuous-v2](https://github.com/opendilab/LightZero/blob/main/zoo/box2d/lunarlander/envs/lunarlander_env.py).
+- These Gumbel MuZero and MuZero benchmarks compare simulation budgets on Pong, MsPacman, Gomoku, and LunarLander. [Atari wrapper](zoo/atari/envs/atari_lightzero_env.py) · [Gomoku](zoo/board_games/gomoku/) · [LunarLander](zoo/box2d/lunarlander/)
 <p align="center">
   <img src="assets/benchmark/ablation/pong_gmz_ns.png" alt="pong_gmz_ns" width="23%" height="auto" style="margin: 0 1%;">
   <img src="assets/benchmark/ablation/mspacman_gmz_ns.png" alt="mspacman_gmz_ns" width="23%" height="auto" style="margin: 0 1%;">
@@ -343,7 +287,7 @@ The following are the detailed paper notes (in Chinese) of the above algorithms:
 - [SampledMuZero](https://github.com/opendilab/LightZero/blob/main/assets/paper_notes/SampledMuZero.pdf)
 - [GumbelMuZero](https://github.com/opendilab/LightZero/blob/main/assets/paper_notes/GumbelMuZero.pdf)
 - [StochasticMuZero](https://github.com/opendilab/LightZero/blob/main/assets/paper_notes/StochasticMuZero.pdf)
-- [NotationTable](https://github.com/opendilab/LightZero/blob/main/assets/paper_notes/SymbolTable.pdf)
+- [Notation Table](assets/paper_notes/NotationTable.pdf)
 
 </details>
 
@@ -351,24 +295,12 @@ You can also refer to the relevant Zhihu column (in Chinese): [In-depth Analysis
 
 ### Algo. Overview
 
-The following are the overview MCTS principle diagrams of the above algorithms:
-
-<details><summary>Click to expand</summary>
-
-- [MCTS](https://github.com/opendilab/LightZero/blob/main/assets/algo_overview/mcts_overview.pdf)
-- [AlphaZero](https://github.com/opendilab/LightZero/blob/main/assets/algo_overview/alphazero_overview.pdf)
-- [MuZero](https://github.com/opendilab/LightZero/blob/main/assets/algo_overview/muzero_overview.png)
-- [EfficientZero](https://github.com/opendilab/LightZero/blob/main/assets/algo_overview/efficientzero_overview.png)
-- [SampledMuZero](https://github.com/opendilab/LightZero/blob/main/assets/algo_overview/sampled_muzero_overview.png)
-- [GumbelMuZero](https://github.com/opendilab/LightZero/blob/main/assets/algo_overview/gumbel_muzero_overview.png)
-- [StochasticMuZero](https://github.com/opendilab/LightZero/blob/main/assets/algo_overview/stochastic_muzero_overview.png)
-
-</details>
+- [MCTS search diagram](assets/algo_overview/mcts_overview.pdf)
+- [AlphaZero diagram](assets/algo_overview/alphazero_overview.pdf)
 
 ## Awesome-MCTS Papers
 
 Here is a collection of research papers about **Monte Carlo Tree Search**.
-[This Section](#awesome-msts-papers) will be continuously updated to track the frontier of MCTS. 
 
 ### Classic & Foundational Papers
 

@@ -145,6 +145,16 @@ class LegacyWrapper:
         return getattr(self.env, name)
 
 
+class RawRewardInfoWrapper(LegacyWrapper):
+    """Expose the reward before clipping without changing environment dynamics."""
+
+    def step(self, action):
+        observation, reward, done, info = self.env.step(action)
+        info = dict(info)
+        info['raw_reward'] = float(reward)
+        return observation, reward, done, info
+
+
 # This TimeLimit class can be replaced by ding.envs.TimeLimitWrapper for better consistency.
 # However, if it needs to be retained, it now works correctly because it wraps the output of GymnasiumToGymWrapper.
 class TimeLimit(LegacyWrapper):
@@ -160,7 +170,7 @@ class TimeLimit(LegacyWrapper):
     def step(self, ac):
         observation, reward, done, info = self.env.step(ac)
         self._elapsed_steps += 1
-        if self._elapsed_steps is not None and self._elapsed_steps >= self._max_episode_steps:
+        if not done and self._max_episode_steps is not None and self._elapsed_steps >= self._max_episode_steps:
             done = True
             info['TimeLimit.truncated'] = True
         return observation, reward, done, info
@@ -234,6 +244,7 @@ def wrap_lightzero(config: EasyDict, episode_life: bool, clip_rewards: bool):
         )
     if config.scale:
         env = ScaledFloatFrameWrapper(env)
+    env = RawRewardInfoWrapper(env)
     if clip_rewards:
         env = ClipRewardWrapper(env)
 
@@ -377,9 +388,10 @@ class GymnasiumToGymWrapper(LegacyWrapper):
         self._seed = None
 
     def seed(self, seed):
+        # Defer reseeding until a real reset reaches this adapter. Resetting
+        # here bypasses EpisodicLifeWrapper: every lost life would silently
+        # start a new game, while the outer wrapper only performs a no-op.
         self._seed = seed
-        # Call gymnasium's new seeder
-        self.env.reset(seed=seed)
 
     def reset(self, **kwargs):
         # If seed is in kwargs, use it with priority
@@ -396,6 +408,8 @@ class GymnasiumToGymWrapper(LegacyWrapper):
     def step(self, action):
         # Call gymnasium's step, which returns (obs, rew, terminated, truncated, info)
         obs, rew, terminated, truncated, info = self.env.step(action)
+        if truncated and not terminated:
+            info = dict(info, **{'TimeLimit.truncated': True})
         # Merge terminated and truncated into done
         done = terminated or truncated
         # Return 4 values to match legacy gym API

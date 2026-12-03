@@ -333,7 +333,7 @@ class MuZeroGameBuffer(GameBuffer):
             action_mask_segment.append(game_segment.action_mask_segment)
             to_play_segment.append(game_segment.to_play_segment)
 
-            truncation_length = game_segment_len
+            truncation_length = self._td_bootstrap_state_count(game_segment)
 
             for current_index in range(state_index, state_index + self._cfg.num_unroll_steps + 1):
                 # get the <num_unroll_steps+1>  bootstrapped target obs

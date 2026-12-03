@@ -75,12 +75,14 @@ class AtariEnvLightZero(BaseEnv):
         # (int) Specifies the number of consecutive frames to stack after collecting environment data.
         # The stacking process is applied within the collector and evaluator modules.
         frame_stack_num=1,
+        collector_episode_life=True,
         # (int) The number of frames to skip between each action. Higher values result in faster simulation.
         frame_skip=4,
         # (bool) If True, the game ends when the agent loses a life, otherwise, the game only ends when all lives are lost.
         episode_life=True,
         # (bool) If True, the rewards are clipped to a certain range, usually between -1 and 1, to reduce variance.
         clip_rewards=True,
+        collector_reward_scale=1.0,
         # (bool) If True, the channels of the observation images are placed last (e.g., height, width, channels).
         # Default is False, which means the channels are placed first (e.g., channels, height, width).
         channel_last=False,
@@ -132,6 +134,9 @@ class AtariEnvLightZero(BaseEnv):
         self._init_flag = False
         self.channel_last = self.cfg.channel_last
         self.clip_rewards = self.cfg.clip_rewards
+        self.reward_scale = self.cfg.get('reward_scale', 1.0)
+        if not np.isfinite(self.reward_scale) or self.reward_scale <= 0:
+            raise ValueError('reward_scale must be positive and finite')
         self.episode_life = self.cfg.episode_life
         self._timestep = 0
 
@@ -195,6 +200,12 @@ class AtariEnvLightZero(BaseEnv):
 
         self.obs = to_ndarray(obs)
         self._eval_episode_return = 0.
+        self._raw_episode_return = 0.
+        self._clipped_episode_return = 0.
+        ale = getattr(getattr(self._env, 'unwrapped', None), 'ale', None)
+        self._previous_lives = ale.lives() if ale is not None else None
+        self._first_life_return = 0.
+        self._lost_life = False
         self._timestep = 0
         obs = self.observe()
         return obs
@@ -210,8 +221,22 @@ class AtariEnvLightZero(BaseEnv):
         """
         obs, reward, done, info = self._env.step(action)
         self.obs = to_ndarray(obs)
-        self.reward = np.array(reward).astype(np.float32)
+        self.reward = np.array(reward * self.reward_scale, dtype=np.float32)
         self._eval_episode_return += self.reward
+        raw_reward = info.get('raw_reward', None if self.clip_rewards else reward)
+        if raw_reward is None:
+            # A custom clipped wrapper may not expose the original reward.
+            # Missing raw data must not be presented as a measured raw score.
+            self._raw_episode_return = None
+        elif self._raw_episode_return is not None:
+            self._raw_episode_return += float(raw_reward)
+        self._clipped_episode_return += float(np.sign(reward if raw_reward is None else raw_reward))
+        lives = info.get('lives')
+        if lives is not None and self._previous_lives is not None:
+            if not self._lost_life and raw_reward is not None:
+                self._first_life_return += float(raw_reward)
+            self._lost_life |= lives < self._previous_lives
+            self._previous_lives = lives
         self._timestep += 1
         # if self._timestep % 200 == 0:
         #     logging.info(f'self._timestep: {self._timestep}')
@@ -219,6 +244,21 @@ class AtariEnvLightZero(BaseEnv):
         if done:
             logging.info(f'one episode done! total episode length is: {self._timestep}')
             info['eval_episode_return'] = self._eval_episode_return
+            if not self.episode_life:
+                info.setdefault('episode_info', {}).update(
+                    episode_decisions=self._timestep,
+                    time_limit_truncated=bool(info.get('TimeLimit.truncated', False)),
+                )
+            if self._raw_episode_return is not None:
+                info['raw_episode_return'] = self._raw_episode_return
+                if not self.episode_life and lives is not None and self._previous_lives is not None:
+                    info.setdefault('episode_info', {}).update(
+                        first_life_raw=self._first_life_return,
+                        later_lives_raw=self._raw_episode_return - self._first_life_return,
+                    )
+            info['clipped_episode_return'] = self._clipped_episode_return
+            info['episode_return_is_clipped'] = bool(self.clip_rewards)
+            info['episode_return_is_life'] = bool(self.episode_life)
             logging.debug(f'one episode of {self.cfg.env_id} done')
 
         return BaseEnvTimestep(observation, self.reward, done, info)
@@ -294,8 +334,9 @@ class AtariEnvLightZero(BaseEnv):
         collector_env_num = cfg.pop('collector_env_num')
         cfg = copy.deepcopy(cfg)
         cfg.max_episode_steps = cfg.collect_max_episode_steps
-        cfg.episode_life = True
-        cfg.clip_rewards = True
+        cfg.episode_life = cfg.get('collector_episode_life', True)
+        cfg.clip_rewards = cfg.get('clip_rewards', True)
+        cfg.reward_scale = cfg.get('collector_reward_scale', 1.0)
         return [cfg for _ in range(collector_env_num)]
 
     @staticmethod
@@ -305,4 +346,5 @@ class AtariEnvLightZero(BaseEnv):
         cfg.max_episode_steps = cfg.eval_max_episode_steps
         cfg.episode_life = False
         cfg.clip_rewards = False
+        cfg.reward_scale = 1.0
         return [cfg for _ in range(evaluator_env_num)]

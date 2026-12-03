@@ -14,6 +14,7 @@ from torch.nn import L1Loss
 
 from lzero.mcts.buffer.game_segment import GameSegment
 from lzero.mcts.utils import prepare_observation
+from lzero.worker.return_metrics import RETURN_METRICS, explicit_return_metrics
 
 
 @SERIAL_COLLECTOR_REGISTRY.register('segment_muzero')
@@ -151,6 +152,7 @@ class MuZeroSegmentCollector(ISerialCollector):
         self.dones = np.array([False for _ in range(self._env_num)])
         self.last_game_segments = [None for _ in range(self._env_num)]
         self.last_game_priorities = [None for _ in range(self._env_num)]
+        self._frame_windows = [deque(maxlen=self.policy_config.model.frame_stack_num) for _ in range(self._env_num)]
 
         self._episode_info = []
         self._total_envstep_count = 0
@@ -274,6 +276,11 @@ class MuZeroSegmentCollector(ISerialCollector):
         last_game_segments[i].valid_transition_count = min(
             len(last_game_segments[i].action_segment), self.policy_config.game_segment_length
         )
+        if len(game_segments[i].action_segment) > 0:
+            last_game_segments[i].replay_tail_terminal = (
+                getattr(game_segments[i], 'replay_tail_terminal', False)
+                and len(pad_action_lst) == len(game_segments[i].action_segment)
+            )
 
         # Pad and finalize the last game segment.
         if self.policy_config.gumbel_algo:
@@ -294,9 +301,9 @@ class MuZeroSegmentCollector(ISerialCollector):
 
         last_game_segments[i].game_segment_to_array()
 
-        # ``last_game_segments[i]`` always precedes ``game_segments[i]`` and is
-        # therefore non-terminal, even when the current segment ended the episode.
-        self.game_segment_pool.append((last_game_segments[i], last_game_priorities[i], False))
+        # A terminal action can exactly fill a segment, leaving an empty successor.
+        ends_episode = bool(done[i]) and len(game_segments[i].action_segment) == 0
+        self.game_segment_pool.append((last_game_segments[i], last_game_priorities[i], ends_episode))
 
         # Reset placeholders for the next collection cycle.
         last_game_segments[i] = None
@@ -344,11 +351,13 @@ class MuZeroSegmentCollector(ISerialCollector):
     ) -> GameSegment:
         """Carry exact short history across storage segments for contextual UniZero targets."""
         segment.collection_train_iter = int(train_iter)
+        segment.replay_tail_terminal = False
         if previous_segment is None:
             return segment
         if not (
             getattr(self.policy_config, 'contextual_reanalysis', False)
             or getattr(self.policy_config, 'bootstrap_value_context', False)
+            or getattr(self.policy_config, 'learner_replay_context', False)
         ):
             return segment
         world_model_cfg = getattr(self.policy_config.model, 'world_model_cfg', None)
@@ -419,10 +428,12 @@ class MuZeroSegmentCollector(ISerialCollector):
         ]
 
         # Stacked observation windows for initializing game segments.
-        observation_window_stack = [deque(maxlen=self.policy_config.model.frame_stack_num) for _ in range(env_nums)]
+        observation_window_stack = self._frame_windows
         for env_id in range(env_nums):
-            initial_frames = [to_ndarray(init_obs[env_id]['observation']) for _ in range(self.policy_config.model.frame_stack_num)]
-            observation_window_stack[env_id].extend(initial_frames)
+            if not observation_window_stack[env_id]:
+                observation_window_stack[env_id].extend(
+                    [to_ndarray(init_obs[env_id]['observation'])] * self.policy_config.model.frame_stack_num
+                )
             game_segments[env_id].reset(observation_window_stack[env_id])
 
         # Lists for storing values for priority calculation.
@@ -465,6 +476,20 @@ class MuZeroSegmentCollector(ISerialCollector):
                 # Get observations from ready environments.
                 obs = self._env.ready_obs
                 ready_env_id = set(obs.keys())
+                for env_id in ready_env_id:
+                    if not observation_window_stack[env_id]:
+                        # Auto-reset completes asynchronously. Its ready observation belongs
+                        # to the new trajectory, while the preceding step returned a terminal frame.
+                        initial = obs[env_id]
+                        observation_window_stack[env_id].extend(
+                            [to_ndarray(initial['observation'])] * self.policy_config.model.frame_stack_num
+                        )
+                        game_segments[env_id].reset(observation_window_stack[env_id])
+                        self.action_mask_dict[env_id] = to_ndarray(initial['action_mask'])
+                        self.to_play_dict[env_id] = to_ndarray(initial['to_play'])
+                        self.timestep_dict[env_id] = to_ndarray(initial.get('timestep', -1))
+                        if self.policy_config.use_ture_chance_label_in_chance_encoder:
+                            self.chance_dict[env_id] = to_ndarray(initial['chance'])
                 if len(ready_env_id) < self._env_num:
                     self._logger.debug(f'Only {len(ready_env_id)}/{self._env_num} envs are ready.')
 
@@ -540,6 +565,13 @@ class MuZeroSegmentCollector(ISerialCollector):
                 with self._timer:
                     # Handle abnormal timesteps by resetting the environment and policy state.
                     if episode_timestep.info.get('abnormal', False):
+                        observation_window_stack[env_id].clear()
+                        self.last_game_segments[env_id] = self.last_game_priorities[env_id] = None
+                        game_segments[env_id] = self._attach_segment_context(GameSegment(
+                            self._env.action_space, self.policy_config.game_segment_length,
+                            self.policy_config, self.task_id
+                        ), None, train_iter)
+                        pred_values_lst[env_id], search_values_lst[env_id] = [], []
                         self._env.reset({env_id: None})
                         self._policy.reset([env_id])
                         self._reset_stat(env_id)
@@ -565,7 +597,7 @@ class MuZeroSegmentCollector(ISerialCollector):
                             game_segments[env_id].store_search_stats(distributions_dict_with_env_id[env_id], value_dict_with_env_id[env_id])
 
                     # Append the new transition to the game segment.
-                    append_kwargs = {'timestep': to_ndarray(obs.get('timestep', -1))}
+                    append_kwargs = {'timestep': self.timestep_dict_tmp[env_id]}
                     if self.policy_config.use_ture_chance_label_in_chance_encoder:
                         append_kwargs['chance'] = self.chance_dict_tmp[env_id]
                     
@@ -582,6 +614,10 @@ class MuZeroSegmentCollector(ISerialCollector):
                         self.chance_dict[env_id] = to_ndarray(obs['chance'])
 
                     self.dones[env_id] = False if self.policy_config.ignore_done else done
+                    if done:
+                        game_segments[env_id].replay_tail_terminal = bool(
+                            self.dones[env_id] and not info.get('TimeLimit.truncated', False)
+                        )
 
                     if not collect_with_pure_policy:
                         visit_entropies_lst[env_id] += visit_entropy_dict_with_env_id[env_id]
@@ -645,13 +681,13 @@ class MuZeroSegmentCollector(ISerialCollector):
                 self._env_info[env_id]['time'] += self._timer.value + interaction_duration
                 if episode_timestep.done:
                     self._logger.info(f'======== Environment {env_id} episode finished! ========')
-                    self._total_episode_count += 1
 
                     info = {
                         'reward': episode_timestep.info['eval_episode_return'],
                         'time': self._env_info[env_id]['time'],
                         'step': self._env_info[env_id]['step'],
                     }
+                    info.update(explicit_return_metrics(episode_timestep.info))
                     if not collect_with_pure_policy:
                         info['visit_entropy'] = visit_entropies_lst[env_id] / eps_steps_lst[env_id] if eps_steps_lst[env_id] > 0 else 0
                         for metric_name in exploration_metric_names:
@@ -705,7 +741,7 @@ class MuZeroSegmentCollector(ISerialCollector):
                         config=self.policy_config,
                         task_id=self.task_id
                     ), None, train_iter)
-                    game_segments[env_id].reset(observation_window_stack[env_id])
+                    observation_window_stack[env_id].clear()
 
             # Check if the required number of segments has been collected.
             if len(self.game_segment_pool) >= self._default_num_segments:
@@ -782,6 +818,11 @@ class MuZeroSegmentCollector(ISerialCollector):
                 'total_duration': self._total_duration,
                 'visit_entropy_mean': np.mean(visit_entropy),
             }
+            for metric_name in RETURN_METRICS:
+                if all(metric_name in episode for episode in self._episode_info):
+                    info[metric_name + '_mean'] = np.mean([
+                        episode[metric_name] for episode in self._episode_info
+                    ])
             for metric_name in (
                     key for key in self._episode_info[0]
                     if key.startswith('exploration/')
@@ -795,7 +836,10 @@ class MuZeroSegmentCollector(ISerialCollector):
             
             self._episode_info.clear()
 
-            self._logger.info(f"Collector log (rank {self._rank}, task_id {self.task_id}):\n" + '\n'.join([f'{k}: {v}' for k, v in info.items()]))
+            self._logger.info(
+                f"Collector log (rank {self._rank}, task_id {self.task_id}, train_iter {train_iter}):\n"
+                + '\n'.join([f'{k}: {v}' for k, v in info.items()])
+            )
             for k, v in info.items():
                 if k in ['each_reward']:
                     continue

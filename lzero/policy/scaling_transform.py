@@ -123,7 +123,8 @@ def visit_count_temperature(
 def phi_transform(
     discrete_support: DiscreteSupport,
     x: torch.Tensor,
-    label_smoothing_eps: float = 0.0
+    label_smoothing_eps: float = 0.0,
+    smoothing_mode: str = 'uniform',
 ) -> torch.Tensor:
     """
     Overview:
@@ -146,7 +147,10 @@ def phi_transform(
             - Improve generalization through smoother value/reward representations
             - Enhance numerical stability during training
 
-            Formula: smooth_target = (1 - ε) * target + ε / N, where N = support size.
+            Default formula: smooth_target = (1 - ε) * target + ε / N.
+        smoothing_mode: 'local' splits a fraction of each interior atom equally
+            between its neighbors, preserving the projected scalar expectation.
+            Endpoint mass stays in place.
 
     Returns:
         - torch.Tensor
@@ -189,6 +193,19 @@ def phi_transform(
     target.scatter_add_(-1, idx, prob)
 
     # --- 5. Apply label smoothing ------------------------------------------
+    if smoothing_mode == 'local':
+        if not 0 <= label_smoothing_eps <= 1:
+            raise ValueError('Local smoothing requires epsilon in [0, 1]')
+        if label_smoothing_eps == 0 or size < 3:
+            return target
+        transfer = target[..., 1:-1] * (label_smoothing_eps / 2)
+        result = target.clone()
+        result[..., 1:-1] -= 2 * transfer
+        result[..., :-2] += transfer
+        result[..., 2:] += transfer
+        return result
+    if smoothing_mode != 'uniform':
+        raise ValueError(f'Unknown scalar smoothing mode: {smoothing_mode}')
     if label_smoothing_eps > 0:
         # Mix the original "two-hot" target with a uniform distribution
         # smooth_target
