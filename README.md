@@ -37,7 +37,7 @@ English | [简体中文 (Simplified Chinese)](README.zh.md) | [Documentation](ht
 
 ## News
 
-- [2026.12] Fixed UniZero Atari long-run bugs involving replay boundaries, observation–action history, and checkpoint resume. Added opt-in sibling prefetch and concurrent leaf search to batch MCTS inference at the same visit budget. [PR #510](https://github.com/opendilab/LightZero/pull/510) · [Benchmarks (中文)](docs/source/tutorials/algos/unizero_pong_parallel_search_zh.md)
+- [2026.12] Fixed known bugs affecting long-run UniZero Atari training performance and added parallel search within MCTS trees.
 - [2026.02] 🔥 The ScaleZero paper has been accepted as a conference paper at ICLR 2026: [One Model for All Tasks: Leveraging Efficient World Models in Multi-Task Planning](https://arxiv.org/abs/2509.07945).
 - [2025.08] The [ReZero paper](https://openreview.net/forum?id=F9Y7j3AJTu) has been accepted by the CoRL 2025 RemembeRL workshop.
 - [2025.06] The [UniZero paper](https://openreview.net/forum?id=Gl6dF9soQo) has been accepted by Transactions on Machine Learning Research (TMLR 2025).
@@ -103,7 +103,7 @@ For further details, see [Features](#-features), [Framework Structure](#-framewo
 
 **Lightweight**. LightZero integrates multiple MCTS algorithm families behind shared training and evaluation components. [Algorithms](#-integrated-algorithms) · [Environments](zoo/README.md)
 
-**Efficient**. C++ tree search works with PyTorch model inference. UniZero can batch edge predictions within a tree during Atari search. [Search benchmarks (中文)](docs/source/tutorials/algos/unizero_pong_parallel_search_zh.md)
+**Efficient**. C++ tree search works with PyTorch model inference. UniZero can batch edge predictions within a tree during Atari search.
 
 **Easy to understand**. Tutorials and source configurations show how each example connects the environment, policy, and search. [Documentation](#-documentation) · [Paper notes](#paper-notes)
 
@@ -188,7 +188,7 @@ Run these examples from the repository root.
 | Tic-Tac-Toe with MuZero | `python -m zoo.board_games.tictactoe.config.tictactoe_muzero_bot_mode_config` |
 | Pong with UniZero | `python -m zoo.atari.config.atari_unizero_segment_config --env ALE/Pong-v5` |
 
-The Atari UniZero entry also supports MsPacman, checkpoint resume, and optional batched search. [Training and resume (中文)](docs/source/tutorials/algos/unizero_mspacman_10m_zh.md) · [Parallel search (中文)](docs/source/tutorials/algos/unizero_pong_parallel_search_zh.md)
+The Atari UniZero entry also supports MsPacman, checkpoint resume, and optional batched search.
 
 ### Experimental Async Segment Training
 
