@@ -1,6 +1,7 @@
 "use strict";
 
 const files = "abcdefghi";
+const goFiles = "ABCDEFGHJKLMNOPQRST";
 const redPieces = ["", "帅", "仕", "相", "马", "车", "炮", "兵"];
 const blackPieces = ["", "将", "士", "象", "馬", "車", "砲", "卒"];
 const chessLabels = ["", "兵", "马", "象", "车", "后", "王"];
@@ -15,6 +16,7 @@ const side = document.getElementById("side");
 const start = document.getElementById("start");
 const historyTable = document.getElementById("history");
 const promotion = document.getElementById("promotion");
+const pass = document.getElementById("pass");
 
 let settings;
 let game = null;
@@ -84,6 +86,34 @@ function drawChessboard() {
   }
 }
 
+function drawGoBoard(size) {
+  const canvas = document.getElementById("lines");
+  canvas.width = canvas.height = 80 * size;
+  const context = canvas.getContext("2d");
+  const near = 40;
+  const far = canvas.width - near;
+  context.strokeStyle = "#805a38";
+  context.fillStyle = context.strokeStyle;
+  context.lineWidth = size === 19 ? 2.5 : 2;
+  context.beginPath();
+  for (let index = 0; index < size; index++) {
+    const offset = 40 + 80 * index;
+    context.moveTo(near, offset);
+    context.lineTo(far, offset);
+    context.moveTo(offset, near);
+    context.lineTo(offset, far);
+  }
+  context.stroke();
+  const stars = size === 19 ? [3, 9, 15] : [2, 6];
+  const points = stars.flatMap(row => stars.map(column => [row, column]));
+  if (size === 9) points.push([4, 4]);
+  for (const [row, column] of points) {
+    context.beginPath();
+    context.arc(40 + 80 * column, 40 + 80 * row, size === 19 ? 10 : 5, 0, 2 * Math.PI);
+    context.fill();
+  }
+}
+
 async function request(url, data) {
   const options = data === undefined ? {} : {
     method: "POST",
@@ -101,7 +131,7 @@ function renderHistory() {
   for (let index = 0; index < game.history.length; index += 2) {
     const row = document.createElement("tr");
     for (const item of [index / 2 + 1, game.history[index], game.history[index + 1] ?? ""]) {
-      row.insertCell().textContent = item;
+      row.insertCell().textContent = item === "pass" ? "停一手" : item;
     }
     rows.push(row);
   }
@@ -112,6 +142,7 @@ function renderHistory() {
 
 function render() {
   start.disabled = busy || opponent.options.length === 0;
+  pass.disabled = busy || !game?.legal_moves.includes("pass");
   squares.setAttribute("aria-busy", String(busy));
   statusElement.classList.toggle("error", Boolean(error));
   if (!game) {
@@ -126,6 +157,7 @@ function render() {
   const ranks = game.board.length;
   const columns = game.board[0].length;
   const chess = settings.game === "chess";
+  const go = settings.game.startsWith("go");
   boardElement.style.aspectRatio = `${columns} / ${ranks}`;
   squares.style.setProperty("--files", columns);
   squares.style.setProperty("--ranks", ranks);
@@ -137,9 +169,10 @@ function render() {
     const visualRow = Math.floor(index / columns);
     const row = flipped ? visualRow : ranks - 1 - visualRow;
     const column = flipped ? columns - 1 - index % columns : index % columns;
-    const coordinate = files[column] + (row + (chess ? 1 : 0));
+    const coordinate = (go ? goFiles[column] : files[column]) + (row + (chess || go ? 1 : 0));
     const signed = game.board[row][column];
-    const character = chess ? chessLabels[Math.abs(signed)] : signed > 0 ? redPieces[signed] : blackPieces[-signed];
+    const character = go ? (signed ? "棋子" : "") :
+      chess ? chessLabels[Math.abs(signed)] : signed > 0 ? redPieces[signed] : blackPieces[-signed];
     const color = settings.colors[signed < 0 ? 1 : 0];
     const cell = document.createElement("button");
     cell.type = "button";
@@ -149,15 +182,15 @@ function render() {
     cell.setAttribute("aria-label", character ? `${coordinate} ${sideNames[color]}${character}` : coordinate);
     cell.classList.toggle("selected", selected === coordinate);
     cell.classList.toggle("target", Boolean(selected && legal.some(move => move.startsWith(selected + coordinate))));
-    cell.classList.toggle("playable", legal.some(move => move.startsWith(coordinate)));
-    cell.classList.toggle("recent", lastMove?.includes(coordinate) ?? false);
+    cell.classList.toggle("playable", go ? legal.includes(coordinate) : legal.some(move => move.startsWith(coordinate)));
+    cell.classList.toggle("recent", go ? lastMove === coordinate : (lastMove?.includes(coordinate) ?? false));
     if (character) {
       const piece = document.createElement(settings.piece_images ? "img" : "span");
       piece.className = `piece ${color}`;
       if (settings.piece_images) {
         piece.alt = "";
         piece.src = `pieces/${chessImages[Math.abs(signed)]}_${color}.png`;
-      } else {
+      } else if (!go) {
         piece.textContent = character;
       }
       cell.append(piece);
@@ -191,6 +224,10 @@ async function selectSquare(event) {
   if (busy || !game || game.winner) return;
   const coordinate = event.target.closest(".square")?.dataset.square;
   if (!coordinate) return;
+  if (settings.game.startsWith("go")) {
+    if (game.legal_moves.includes(coordinate)) await submitMove(coordinate);
+    return;
+  }
   const moves = selected ? game.legal_moves.filter(move => move.startsWith(selected + coordinate)) : [];
   if (moves.length === 0) {
     selected = selected !== coordinate && game.legal_moves.some(item => item.startsWith(coordinate)) ?
@@ -235,6 +272,7 @@ async function submitMove(move) {
 
 async function init() {
   document.getElementById("new-game").addEventListener("submit", newGame);
+  pass.addEventListener("click", () => submitMove("pass"));
   squares.addEventListener("click", selectSquare);
   squares.addEventListener("keydown", event => {
     if (event.key === "Escape") {
@@ -246,9 +284,16 @@ async function init() {
     settings = await request("api/options");
     document.title = `${settings.title} · LightZero`;
     document.getElementById("game-title").textContent = settings.title;
-    boardElement.dataset.game = settings.game;
-    if (settings.game === "chess") drawChessboard();
-    else drawLines();
+    const go = settings.game.startsWith("go");
+    boardElement.dataset.game = go ? "go" : settings.game;
+    pass.hidden = !go;
+    if (go) {
+      drawGoBoard(Number(settings.game.slice(2)));
+    } else if (settings.game === "chess") {
+      drawChessboard();
+    } else {
+      drawLines();
+    }
     for (const color of settings.colors) side.append(new Option(sideNames[color], color));
     document.getElementById("first-side").textContent = sideNames[settings.colors[0]];
     document.getElementById("second-side").textContent = sideNames[settings.colors[1]];

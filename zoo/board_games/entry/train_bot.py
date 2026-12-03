@@ -20,8 +20,8 @@ def _trainer(algorithm: str):
     }[algorithm]
 
 
-def _parser(algorithms, default_difficulty: Optional[str]) -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+def _parser(algorithms, default_difficulty: Optional[str], parents) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__, parents=list(parents))
     parser.add_argument('algo', choices=algorithms)
     parser.add_argument('--bot-difficulty', choices=BOT_LEVELS, default=default_difficulty)
     parser.add_argument('--seed', type=int, default=0)
@@ -60,9 +60,9 @@ def _set_if_not_none(obj: Any, key: str, value: Any) -> None:
         obj[key] = value
 
 
-def main(game: str, default_difficulty: Optional[str] = None) -> None:
+def main(game: str, default_difficulty: Optional[str] = None, *, parents=()) -> None:
     algorithms = ('alphazero', *CHECKPOINT_ALGORITHMS) if game == 'chinese_chess' else CHECKPOINT_ALGORITHMS
-    parser = _parser(algorithms, default_difficulty)
+    parser = _parser(algorithms, default_difficulty, parents)
     args = parser.parse_args()
     if args.stop_win_rate is not None and (args.algo == 'alphazero' or not 0 <= args.stop_win_rate <= 1):
         parser.error('--stop-win-rate must be between 0 and 1 for MuZero or UniZero')

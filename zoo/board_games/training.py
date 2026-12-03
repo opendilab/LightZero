@@ -9,6 +9,10 @@ BOT_LEVELS = ('random', 'easy', 'medium', 'hard')
 
 
 def load_game_config(game, algorithm):
+    if game in ('go9', 'go19'):
+        from zoo.board_games.go.config import load_config
+
+        return load_config(algorithm, board_size=int(game[2:]))
     module = import_module(f'zoo.board_games.{game}.config')
     return module.load_config(algorithm)
 

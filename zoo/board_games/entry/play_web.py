@@ -252,8 +252,8 @@ def _checkpoint(value: str) -> Checkpoint:
     return Checkpoint(algorithm, path)
 
 
-def main(spec: GameSpec) -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(spec: GameSpec, *, parents=()) -> None:
+    parser = argparse.ArgumentParser(description=__doc__, parents=list(parents))
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=spec.port)
     parser.add_argument('--checkpoint', type=_checkpoint, action='append', default=[], metavar='ALGORITHM=PATH')

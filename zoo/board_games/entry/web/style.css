@@ -46,6 +46,8 @@ h2 { margin: 0 0 16px; font-size: 1rem; letter-spacing: .04em; }
 }
 
 .status.error { color: var(--red); }
+.status-row { display: flex; align-items: start; justify-content: space-between; gap: 12px; }
+#pass { padding: 5px 10px; margin-bottom: 6px; }
 
 .board {
   position: relative;
@@ -120,6 +122,22 @@ h2 { margin: 0 0 16px; font-size: 1rem; letter-spacing: .04em; }
   box-shadow: none;
   pointer-events: none;
   filter: drop-shadow(0 2px 2px #18262945);
+}
+
+.board[data-game="go"] .piece {
+  width: 88%;
+  border-width: 1px;
+  box-shadow: 1px 2px 3px #50381765;
+  pointer-events: none;
+}
+.board[data-game="go"] .piece.black { border-color: #111412; background: radial-gradient(circle at 32% 28%, #62645e, #121512 72%); }
+.board[data-game="go"] .piece.white { border-color: #c5b791; background: radial-gradient(circle at 30% 25%, #fffef6, #ddd3b6 76%); }
+.board[data-game="go"] .square.recent .piece::after {
+  content: "";
+  width: 29%;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  border: 1px solid #b46c3a;
 }
 
 dialog {

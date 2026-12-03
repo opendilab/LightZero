@@ -76,8 +76,8 @@ def summarize(outcomes: List[int]) -> dict:
     )
 
 
-def main(game, env_factory, colors=('red', 'black'), max_plies=500) -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(game, env_factory, colors=('red', 'black'), max_plies=500, *, parents=()) -> None:
+    parser = argparse.ArgumentParser(description=__doc__, parents=list(parents))
     parser.add_argument('algorithm', choices=CHECKPOINT_ALGORITHMS)
     parser.add_argument('checkpoint', type=Path)
     parser.add_argument('--bot-difficulty', choices=BOT_LEVELS, default='easy')
