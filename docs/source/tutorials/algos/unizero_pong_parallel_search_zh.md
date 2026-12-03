@@ -19,25 +19,35 @@ python -m zoo.atari.config.atari_unizero_config --env ALE/Pong-v5 --seed 0 --mct
 
 LightZero 社区曾讨论 GPU 适合加速树搜索的哪些部分，并引用了同一篇知乎文章。下面区分跨根并行、树内并行选叶和预测预取。[LightZero #285](https://github.com/opendilab/LightZero/issues/285) · [知乎原文](https://zhuanlan.zhihu.com/p/688093451)
 
-| 工作 | 对这里的启示 |
-|---|---|
-| Mctx 对独立根做 `vmap`，依次推进每次模拟 | 现有 UniZero 也已经跨根合批。Pong 只有六个评估根，批量还能来自同一棵树的多个动作。[Mctx 搜索代码](https://github.com/google-deepmind/mctx/blob/main/mctx/_src/search.py) |
-| WU-UCT 记录尚未完成的访问，Batch MCTS 比较了 virtual mean 等选叶方法 | 本实现将 WU-UCT 的未完成访问计数映射到 PUCT 的探索项，并用 UniZero 推理估值。同批选叶会改变访问分布，因此单独评估回报。[WU-UCT](https://arxiv.org/abs/1810.11755) · [开源实现](https://github.com/liuanji/WU-UCT) · [并行误差分析](https://arxiv.org/abs/2006.08785) · [Batch MCTS](https://arxiv.org/abs/2104.04278) |
-| Lc0 的经典搜索用空余批容量预取网络结果，开发者也公开比较过批大小与碰撞对棋力的影响 | 可以把预测缓存与树统计分开。对于 UniZero，同一 latent 经不同历史到达时可能产生不同预测，缓存必须按树边区分。[Lc0 实现](https://github.com/LeelaChessZero/lc0/blob/master/src/search/classic/search.cc) · [对局测试](https://lczero.org/dev/wiki/batchsize---node-collisions-testing/) |
-| 自适应 DNN-MCTS 比较 CPU 树并行和 CPU/GPU 之间的批大小；MCTS-NC 将选择、扩展、模拟、回传都搬上 GPU | 前者说明需要在目标硬件上测整次搜索，后者在 Connect4、Gomoku 上使用廉价模拟。这里保留现有 C++ 树，优先合批 Transformer 推理。[自适应并行](https://arxiv.org/abs/2310.05313) · [MCTS-NC 论文](https://doi.org/10.1016/j.softx.2025.102139) · [开源实现](https://github.com/pklesk/mcts_numba_cuda) |
-| 2026 年的 Particle MCTS 将策略改进分解为适合 GPU 的并行粒子计算 | 它提供另一种扩展搜索预算的方法，也改变了搜索策略，需要单独验证训练目标和回报。[Particle MCTS](https://arxiv.org/abs/2605.08982) |
+<table class="docutils">
+<thead>
+<tr><th scope="col">工作</th><th scope="col">对这里的启示</th></tr>
+</thead>
+<tbody>
+<tr><td>Mctx 对独立根做 <code>vmap</code>，依次推进每次模拟</td><td>现有 UniZero 也已经跨根合批。Pong 只有六个评估根，批量还能来自同一棵树的多个动作。<a href="https://github.com/google-deepmind/mctx/blob/main/mctx/_src/search.py">Mctx 搜索代码</a></td></tr>
+<tr><td>WU-UCT 记录尚未完成的访问，Batch MCTS 比较了 virtual mean 等选叶方法</td><td>本实现将 WU-UCT 的未完成访问计数映射到 PUCT 的探索项，并用 UniZero 推理估值。同批选叶会改变访问分布，因此单独评估回报。<a href="https://arxiv.org/abs/1810.11755">WU-UCT</a> · <a href="https://github.com/liuanji/WU-UCT">开源实现</a> · <a href="https://arxiv.org/abs/2006.08785">并行误差分析</a> · <a href="https://arxiv.org/abs/2104.04278">Batch MCTS</a></td></tr>
+<tr><td>Lc0 的经典搜索用空余批容量预取网络结果，开发者也公开比较过批大小与碰撞对棋力的影响</td><td>可以把预测缓存与树统计分开。对于 UniZero，同一 latent 经不同历史到达时可能产生不同预测，缓存必须按树边区分。<a href="https://github.com/LeelaChessZero/lc0/blob/master/src/search/classic/search.cc">Lc0 实现</a> · <a href="https://lczero.org/dev/wiki/batchsize---node-collisions-testing/">对局测试</a></td></tr>
+<tr><td>自适应 DNN-MCTS 比较 CPU 树并行和 CPU/GPU 之间的批大小；MCTS-NC 将选择、扩展、模拟、回传都搬上 GPU</td><td>前者说明需要在目标硬件上测整次搜索，后者在 Connect4、Gomoku 上使用廉价模拟。这里保留现有 C++ 树，优先合批 Transformer 推理。<a href="https://arxiv.org/abs/2310.05313">自适应并行</a> · <a href="https://doi.org/10.1016/j.softx.2025.102139">MCTS-NC 论文</a> · <a href="https://github.com/pklesk/mcts_numba_cuda">开源实现</a></td></tr>
+<tr><td>2026 年的 Particle MCTS 将策略改进分解为适合 GPU 的并行粒子计算</td><td>它提供另一种扩展搜索预算的方法，也改变了搜索策略，需要单独验证训练目标和回报。<a href="https://arxiv.org/abs/2605.08982">Particle MCTS</a></td></tr>
+</tbody>
+</table>
 
 ## Pong 搜索实测
 
 用 seed 0 的 history TD5 在 281,341 步的固定权重，在同一张卡上重放相同的 ALE 轨迹。每档预算使用 6 个环境种子（733001–733006），热身 4 批后计时 64 批，共 384 个决策。各模式交错测两次，表中取搜索耗时中位数。
 
-| 模式 | 25 次访问 | 50 次访问 |
-|---|---:|---:|
-| 串行 | 10.27 s | 21.45 s |
-| 预取宽度 3 | 3.54 s · **2.90×** | 6.62 s · **3.24×** |
-| 并发选叶宽度 2 | 3.10 s · **3.32×** | 5.82 s · **3.68×** |
-| 并发选叶宽度 3 | 2.18 s · **4.71×** | 4.30 s · **4.99×** |
-| 并发选叶宽度 4 | 1.77 s · **5.79×** | 3.39 s · **6.33×** |
+<table class="docutils">
+<thead>
+<tr><th scope="col">模式</th><th scope="col">25 次访问</th><th scope="col">50 次访问</th></tr>
+</thead>
+<tbody>
+<tr><td>串行</td><td>10.27 s</td><td>21.45 s</td></tr>
+<tr><td>预取宽度 3</td><td>3.54 s · <strong>2.90×</strong></td><td>6.62 s · <strong>3.24×</strong></td></tr>
+<tr><td>并发选叶宽度 2</td><td>3.10 s · <strong>3.32×</strong></td><td>5.82 s · <strong>3.68×</strong></td></tr>
+<tr><td>并发选叶宽度 3</td><td>2.18 s · <strong>4.71×</strong></td><td>4.30 s · <strong>4.99×</strong></td></tr>
+<tr><td>并发选叶宽度 4</td><td>1.77 s · <strong>5.79×</strong></td><td>3.39 s · <strong>6.33×</strong></td></tr>
+</tbody>
+</table>
 
 相对串行，预取宽度 3 在两档预算分别有 384/384 个首选动作、382/384 个根访问分布一致。并发宽度 4 的首选动作分别有 333/384 和 362/384 个一致。并发批宽改变了 PUCT 在回传之间的选边次序。采集还会加入根噪声，并按时钟初始化平局选择的随机数。
 
@@ -47,21 +57,31 @@ LightZero 社区曾讨论 GPU 适合加速树搜索的哪些部分，并引用�
 
 截至 2026-12-03，三组都完成了 seed 0 的训练。每 20k 环境决策评估六局原分，评估关闭按命终止，单局上限为 12,000 决策。六局均分达到 19 或训练达到 400k 决策时结束。
 
-| 训练搜索 | 首次均分 ≥15 | 首次均分 ≥19 | 终点步数 | 终点六局均分 |
-|---|---:|---:|---:|---:|
-| 串行 | 201,551 | — | 401,518 | 15.67 |
-| 预取宽度 3 | 260,083 | 340,068 | 340,068 | 19.83 |
-| 并发选叶宽度 4 | 121,251 | 121,251 | 121,251 | 19.00 |
+<table class="docutils">
+<thead>
+<tr><th scope="col">训练搜索</th><th scope="col">首次均分 ≥15</th><th scope="col">首次均分 ≥19</th><th scope="col">终点步数</th><th scope="col">终点六局均分</th></tr>
+</thead>
+<tbody>
+<tr><td>串行</td><td>201,551</td><td>—</td><td>401,518</td><td>15.67</td></tr>
+<tr><td>预取宽度 3</td><td>260,083</td><td>340,068</td><td>340,068</td><td>19.83</td></tr>
+<tr><td>并发选叶宽度 4</td><td>121,251</td><td>121,251</td><td>121,251</td><td>19.00</td></tr>
+</tbody>
+</table>
 
 在 80k、100k、120k 三个共同评估点，串行、预取和并发的窗口均分分别为 5.44、10.44、10.00。预取组在 180–240k 窗口出现回落。串行全程最高为 18.33，因此这次单种子试验缺少三个模式均达到 19 的比较点。
 
 用终点 checkpoint 在同一组留出种子 284031–284036 上各评六局，搜索预算均为 50。括号为触及单局上限的局数。
 
-| 训练搜索 | 按训练模式评估 | 同权重改用串行评估 |
-|---|---:|---:|
-| 串行 | 待完成 | 同左 |
-| 预取宽度 3 | 18.50（1） | 11.17（2） |
-| 并发选叶宽度 4 | 15.00（1） | 19.33（0） |
+<table class="docutils">
+<thead>
+<tr><th scope="col">训练搜索</th><th scope="col">按训练模式评估</th><th scope="col">同权重改用串行评估</th></tr>
+</thead>
+<tbody>
+<tr><td>串行</td><td>待完成</td><td>同左</td></tr>
+<tr><td>预取宽度 3</td><td>18.50（1）</td><td>11.17（2）</td></tr>
+<tr><td>并发选叶宽度 4</td><td>15.00（1）</td><td>19.33（0）</td></tr>
+</tbody>
+</table>
 
 并发宽度 4 的原搜索有一局相持到上限，计入原分 −1。同一权重改用串行后，该种子得 19。预取权重在串行复评时也有两局截断。长训使用的搜索模式、终点评估的搜索模式和逐局截断数都随结果记录，便于追查分差。
 

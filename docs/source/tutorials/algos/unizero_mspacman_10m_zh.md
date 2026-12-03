@@ -4,12 +4,17 @@
 
 ## 默认的 history TD5 配方
 
-| 环节 | 设置 |
-|---|---|
-| 环境与奖励 | 单帧 RGB 64×64，按命训练。训练奖励为游戏原分 × 0.1，保留豆子、能量豆和吃鬼的奖励差异 |
-| 决策与转移 | 20-token Transformer 窗口。采集、学习和目标网络使用真实观测与动作历史 |
-| 学习 | TD5、unroll 10、batch 256、500k 回放、replay ratio 0.1。奖励与价值用均匀平滑 0.1，策略用 0.05 |
-| 搜索与评估 | 采集 25 次、评估 50 次访问。使用固定种子评估六局原分，在采集批次边界触发。常规间隔为 100k 决策。Pong 为 20k 决策，每局上限 12,000 决策 |
+<table class="docutils">
+<thead>
+<tr><th scope="col">环节</th><th scope="col">设置</th></tr>
+</thead>
+<tbody>
+<tr><td>环境与奖励</td><td>单帧 RGB 64×64，按命训练。训练奖励为游戏原分 × 0.1，保留豆子、能量豆和吃鬼的奖励差异</td></tr>
+<tr><td>决策与转移</td><td>20-token Transformer 窗口。采集、学习和目标网络使用真实观测与动作历史</td></tr>
+<tr><td>学习</td><td>TD5、unroll 10、batch 256、500k 回放、replay ratio 0.1。奖励与价值用均匀平滑 0.1，策略用 0.05</td></tr>
+<tr><td>搜索与评估</td><td>采集 25 次、评估 50 次访问。使用固定种子评估六局原分，在采集批次边界触发。常规间隔为 100k 决策。Pong 为 20k 决策，每局上限 12,000 决策</td></tr>
+</tbody>
+</table>
 
 ## 历史、奖励和回放边界
 
@@ -35,14 +40,19 @@ MsPacman 单帧缺少鬼移动方向与之前的动作信息。模型读到当�
 
 ## 截至 2026-12-03 的同预算结果
 
-| MsPacman 设置 | 共同窗口 | 六局原分的窗口均值 |
-|---|---:|---:|
-| 原片段决策历史 / 对齐决策历史 | 3.2–3.8M | 1,441 / **2,078** |
-| 原分/10 TD5 / 原分/10 TD15 | 1.0–1.4M | **2,102** / 1,383 |
-| 裁剪奖励 TD5 / 裁剪奖励 TD15 | 1.0–1.4M | 967 / 840 |
-| TD5 control / TD5 history | 0.5–0.9M | 2,104 / **2,210** |
-| fast 串行 / fast 同父预取宽度 3 | 0.5–0.9M | **2,986** / **2,882** |
-| history TD5 加相邻标量平滑 | 0.5–0.9M | 1,092 |
+<table class="docutils">
+<thead>
+<tr><th scope="col">MsPacman 设置</th><th scope="col">共同窗口</th><th scope="col">六局原分的窗口均值</th></tr>
+</thead>
+<tbody>
+<tr><td>原片段决策历史 / 对齐决策历史</td><td>3.2–3.8M</td><td>1,441 / <strong>2,078</strong></td></tr>
+<tr><td>原分/10 TD5 / 原分/10 TD15</td><td>1.0–1.4M</td><td><strong>2,102</strong> / 1,383</td></tr>
+<tr><td>裁剪奖励 TD5 / 裁剪奖励 TD15</td><td>1.0–1.4M</td><td>967 / 840</td></tr>
+<tr><td>TD5 control / TD5 history</td><td>0.5–0.9M</td><td>2,104 / <strong>2,210</strong></td></tr>
+<tr><td>fast 串行 / fast 同父预取宽度 3</td><td>0.5–0.9M</td><td><strong>2,986</strong> / <strong>2,882</strong></td></tr>
+<tr><td>history TD5 加相邻标量平滑</td><td>0.5–0.9M</td><td>1,092</td></tr>
+</tbody>
+</table>
 
 相邻平滑在数值往返测试中把标量 40 的解码结果由 33.40 校正到 40.00，实跑组在当前窗口仍然落后。TD30 的两组在 0.5–0.7M 的窗口均分为 986、1,018，对应 TD5 组为 2,246、2,102。较弱组已停在可恢复断点。已有较长期数据的对齐决策历史组在 3.8M 为 2,187，原分/10 TD5 在 1.8M 为 2,398。窗口结果来自单个训练种子，后续仍需看 4–6M、6–8M、8–10M 三段和独立种子。[标量投影测试](https://github.com/opendilab/LightZero/blob/main/lzero/policy/tests/test_scalar_target_smoothing.py)
 
@@ -54,11 +64,16 @@ Qbert 的 history TD5 在 0.5M、0.7M、0.9M 分别为 **9,950、15,075、15,067
 
 在 200,920 步的相同 MsPacman 权重上，预取宽度 3 的六局独立评估均分为 2,105，与串行逐局得分和动作哈希一致，按每决策计的树搜索提速为 4.02×。新的并发选叶宽度 4 使用真实回传加待完成访问计数。短测在各自同卡重放种子 2261101–2261106 的动作，热身 4 批后每档计时 192 个决策，串行在候选前后各测一次取均值。
 
-| 游戏及固定权重 | 25 次访问提速 | 50 次访问提速 | 50 次时首选动作一致 |
-|---|---:|---:|---:|
-| MsPacman，1.15M | 5.44× | 7.46× | 186/192 |
-| Qbert，0.95M | 5.45× | 5.91× | 190/192 |
-| Breakout，零步 | 5.43× | 6.89× | 192/192 |
+<table class="docutils">
+<thead>
+<tr><th scope="col">游戏及固定权重</th><th scope="col">25 次访问提速</th><th scope="col">50 次访问提速</th><th scope="col">50 次时首选动作一致</th></tr>
+</thead>
+<tbody>
+<tr><td>MsPacman，1.15M</td><td>5.44×</td><td>7.46×</td><td>186/192</td></tr>
+<tr><td>Qbert，0.95M</td><td>5.45×</td><td>5.91×</td><td>190/192</td></tr>
+<tr><td>Breakout，零步</td><td>5.43×</td><td>6.89×</td><td>192/192</td></tr>
+</tbody>
+</table>
 
 三款游戏均核对了每根完整提交 25/50 次访问。Breakout 取自未训练权重的短轨迹，六个种子的前 160 次决策都选了 NOOP。该次长训在 100k 步开始正式评估。三款游戏均已验证保留激活与并发宽度 4 配方能从非零断点恢复，完整 10M 学习曲线和总训练时间仍在积累。[并行搜索原理与测量命令](unizero_pong_parallel_search_zh.md)
 
