@@ -9,11 +9,23 @@ python -m zoo.atari.config.atari_unizero_config --env ALE/Pong-v5 --seed 0 --mct
 ```
 
 - **同父节点预测预取**由 `policy.mcts_sibling_batch_size` 控制。PUCT 选中的边缺少预测时，同批预测该父节点下先验最高的其他未访问合法动作。结果按「根、父节点、动作」缓存。每棵树仍逐次选边和回传，预取可能增加模型预测的边数。
-- **同树并发选叶**由 `policy.mcts_leaf_batch_size` 控制。每棵树先预订最多指定数量的不同叶子，用已完成访问加未完成访问计算 PUCT 的探索项。Q 和价值归一化使用已回传的结果。分支中的候选叶用完后回溯，本轮可用叶用完便推理并提交当前批次。每个选中叶在推理成功后扩展并回传一次。现阶段支持单玩家环境，访问分布可能随批宽改变。[C++ 选叶与回传](https://github.com/opendilab/LightZero/blob/main/lzero/mcts/ctree/ctree_muzero/lib/cnode.cpp)
+- **同树并发选叶**由 `policy.mcts_leaf_batch_size` 控制。每棵树先预订最多指定数量的不同叶子，用已完成访问加未完成访问计算 PUCT 的探索项。Q 和价值归一化使用已回传的结果。分支中的候选叶用完后回溯，本轮可用叶用完便推理并提交当前批次。每个选中叶在推理成功后扩展并回传一次。现阶段支持单玩家环境，访问分布可能随批宽改变。[C++ 选叶与回传](https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/mcts/ctree/ctree_muzero/lib/cnode.cpp)
 
-两种方式都按历史长度合并不同树的请求，预测奖励、后继、策略和值。采集和评估分别提交 25 和 50 次访问。[调度与模型调用](https://github.com/opendilab/LightZero/blob/main/lzero/mcts/tree_search/unizero_batched_search.py) · [串并行对照测试](https://github.com/opendilab/LightZero/blob/main/lzero/mcts/tests/test_unizero_sibling_search.py)
+```text
+同父预取
+  PUCT 选一条边 → 合批预测选中边和同父备选边
+                   ├─ 选中边回传 → 再选下一条边
+                   └─ 备选预测入缓存 → 被选中时复用
 
-20-token 上下文饱和时，父节点保留 17 个 token；拼入动作后预测奖励和后继，拼入预测后继后用 19 个 token 计算策略和值，随后裁回 17 个。批次宽度和兄弟动作均不改变这个窗口。[世界模型](https://github.com/opendilab/LightZero/blob/main/lzero/model/unizero_world_models/world_model.py)
+同树并发选叶
+  PUCT 用待完成计数连续预订不同叶子
+    → 合批推理这一轮选中的叶子
+    → 按选叶顺序扩展并逐条回传 → 开始下一轮
+```
+
+两种方式都按历史长度合并不同树的请求，预测奖励、后继、策略和值。采集和评估分别提交 25 和 50 次访问。[调度与模型调用](https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/mcts/tree_search/unizero_batched_search.py) · [串并行对照测试](https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/mcts/tests/test_unizero_sibling_search.py)
+
+20-token 上下文饱和时，父节点保留 17 个 token。拼入动作后预测奖励和后继，再拼入预测的后继，用 19 个 token 计算策略和值，随后裁回 17 个。两种批处理方式都用这个历史窗口。[世界模型](https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/model/unizero_world_models/world_model.py)
 
 ## 方案依据
 
@@ -68,7 +80,7 @@ LightZero 社区曾讨论 GPU 适合加速树搜索的哪些部分，并引用�
 </tbody>
 </table>
 
-在 80k、100k、120k 三个共同评估点，串行、预取和并发的窗口均分分别为 5.44、10.44、10.00。预取组在 180–240k 窗口出现回落。串行全程最高为 18.33，因此这次单种子试验缺少三个模式均达到 19 的比较点。
+在 80k、100k、120k 三个共同评估点，串行、预取和并发的窗口均分分别为 5.44、10.44、10.00。预取组在 180–240k 窗口出现回落。串行全程最高为 18.33。
 
 用终点 checkpoint 在同一组留出种子 284031–284036 上各评六局，搜索预算均为 50。括号为触及单局上限的局数。
 
@@ -77,19 +89,21 @@ LightZero 社区曾讨论 GPU 适合加速树搜索的哪些部分，并引用�
 <tr><th scope="col">训练搜索</th><th scope="col">按训练模式评估</th><th scope="col">同权重改用串行评估</th></tr>
 </thead>
 <tbody>
-<tr><td>串行</td><td>待完成</td><td>同左</td></tr>
+<tr><td>串行</td><td>15.67（0）</td><td>同左</td></tr>
 <tr><td>预取宽度 3</td><td>18.50（1）</td><td>11.17（2）</td></tr>
 <tr><td>并发选叶宽度 4</td><td>15.00（1）</td><td>19.33（0）</td></tr>
 </tbody>
 </table>
 
-并发宽度 4 的原搜索有一局相持到上限，计入原分 −1。同一权重改用串行后，该种子得 19。预取权重在串行复评时也有两局截断。长训使用的搜索模式、终点评估的搜索模式和逐局截断数都随结果记录，便于追查分差。
+串行的六局原分为 19、14、16、17、14、14。按各自训练模式评估，预取和并发的均分差为 +2.83 和 −0.67，两组都在预设的 3 分容许差值内。按共同达到 19 的验收条件，此次收敛比较仍未定论。
+
+并发宽度 4 的原搜索有一局相持到上限，计入原分 −1。同一权重改用串行后，该种子得 19。预取权重在串行复评时有两局截断。逐局记录搜索模式和截断数，有助于解释同一权重在两种评估中的分差。
 
 复现学习曲线时，用开头的命令启动两组并行训练。串行组省略宽度选项。断点恢复方式见同目录的长训指南。[训练与恢复](unizero_mspacman_10m_zh.md)
 
 ## 复现比较
 
-将 `RUN_DIR` 和 `CHECKPOINT` 设为训练输出目录和断点路径。以下命令在同一卡上计时 68 批中的后 64 批。串行先记录实际应用到 ALE 的动作，各模式再按同一轨迹做完整搜索。计时覆盖选边、推理、传输和回传。也可使用同一工具比较其他 Atari 游戏。[基准脚本](https://github.com/opendilab/LightZero/blob/main/zoo/atari/benchmarks/unizero_search.py)
+将 `RUN_DIR` 和 `CHECKPOINT` 设为训练输出目录和断点路径。以下命令在同一卡上计时 68 批中的后 64 批。串行先记录实际应用到 ALE 的动作，各模式再按同一轨迹做完整搜索。计时覆盖选边、推理、传输和回传。也可使用同一工具比较其他 Atari 游戏。[基准脚本](https://github.com/opendilab/LightZero/blob/v0.3.0/zoo/atari/benchmarks/unizero_search.py)
 
 ```bash
 for visits in 25 50; do
@@ -112,5 +126,5 @@ done
 ```bash
 python -m zoo.atari.benchmarks.unizero_search \
     --config "$RUN_DIR/total_config.py" --checkpoint "$CHECKPOINT" \
-    --seed 912031 --simulations 50 --leaf-width 4 --output pong-leaves4-heldout.json
+    --seed 284031 --simulations 50 --leaf-width 4 --output pong-leaves4-heldout.json
 ```

@@ -1,6 +1,6 @@
 # UniZero Atari 长训与 MsPacman 10M 实验
 
-单任务 Atari 使用 history TD5 配方。MsPacman、Qbert 和 Breakout 的预算为 10M 环境决策步，每个决策重复四帧。Pong 的预算为 400k，六局均分达到 19 时停止。[训练配置](https://github.com/opendilab/LightZero/blob/main/zoo/atari/config/atari_unizero_segment_config.py)
+单任务 Atari 使用 history TD5 配方。MsPacman、Qbert 和 Breakout 的预算为 10M 环境决策步，每个决策重复四帧。Pong 的预算为 400k，六局均分达到 19 时停止。[训练配置](https://github.com/opendilab/LightZero/blob/v0.3.0/zoo/atari/config/atari_unizero_segment_config.py)
 
 ## 默认的 history TD5 配方
 
@@ -18,9 +18,17 @@
 
 ## 历史、奖励和回放边界
 
-MsPacman 单帧缺少鬼移动方向与之前的动作信息。模型读到当前观测时计算策略与价值，再接入候选动作预测这条边的即时奖励和后继。训练时策略头拟合 MCTS 访问分布，价值头拟合 TD 目标。训练监督来自回放里实际执行的动作，MCTS 用同一个预测函数比较候选动作。[世界模型](https://github.com/opendilab/LightZero/blob/main/lzero/model/unizero_world_models/world_model.py) · [回放历史与转移掩码](https://github.com/opendilab/LightZero/blob/main/lzero/mcts/buffer/game_buffer_unizero.py)
+MsPacman 单帧缺少鬼移动方向与之前的动作信息。模型读到当前观测时计算策略与价值，再接入候选动作预测这条边的即时奖励和后继。训练时策略头拟合 MCTS 访问分布，价值头拟合 TD 目标。训练监督来自回放里实际执行的动作，MCTS 用同一个预测函数比较候选动作。[世界模型](https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/model/unizero_world_models/world_model.py) · [回放历史与转移掩码](https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/mcts/buffer/game_buffer_unizero.py)
 
-学习更新可能清空采集端的 KV 缓存。采集器保留每个环境最近的真实观测和动作，清缓存后用当前网络重建历史。固定权重诊断中，未重建时同一根的输入从 19 个 token 缩到 3 个，策略先验的总变差距离为 0.209。[采集历史维护](https://github.com/opendilab/LightZero/blob/main/lzero/policy/unizero.py)
+```text
+同一条真实历史 h[t] = (..., o[t-1], a[t-1], o[t])
+  ├─ 读到 o[t] → 策略与价值
+  │               拟合搜索访问分布和 TD 目标
+  └─ 追加 a[t] → 即时奖励与后继状态
+                  拟合 r[t] 和真实后继 o[t+1] 的编码
+```
+
+学习更新可能清空采集端的 KV 缓存。采集器保留每个环境最近的真实观测和动作，清缓存后用当前网络重建历史。固定权重诊断中，未重建时同一根的输入从 19 个 token 缩到 3 个，策略先验的总变差距离为 0.209。[采集历史维护](https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/policy/unizero.py)
 
 两类监督有各自的有效条件。一次真实动作带来的奖励和末帧可训练转移头，末帧也可能给较早位置提供 TD bootstrap。padding 只补张量形状。
 
@@ -36,7 +44,7 @@ MsPacman 单帧缺少鬼移动方向与之前的动作信息。模型读到当�
     掩蔽该位置的价值监督
 ```
 
-存储切段与时间截断使用后继可用性判断。真实终止结清回报，跨生命的重置观测属于下一段。旧的 unroll + TD 固定预留规则会漏掉部分片尾真实样本。奖励方面，MsPacman 的分值大小能区分吃豆与吃鬼，符号裁剪会合并这些事件。Pong 的一次得失分本身只有 −1、0、+1，且按命开关对它的训练协议影响较小。[回放入库与 bootstrap](https://github.com/opendilab/LightZero/blob/main/lzero/mcts/buffer/game_buffer.py) · [边界回归测试](https://github.com/opendilab/LightZero/blob/main/lzero/mcts/tests/test_unizero_replay_boundaries.py)
+存储切段与时间截断使用后继可用性判断。真实终止结清回报，跨生命的重置观测属于下一段。旧的 unroll + TD 固定预留规则会漏掉部分片尾真实样本。奖励方面，MsPacman 的分值大小能区分吃豆与吃鬼，符号裁剪会合并这些事件。Pong 的一次得失分本身只有 −1、0、+1，且按命开关对它的训练协议影响较小。[回放入库与 bootstrap](https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/mcts/buffer/game_buffer.py) · [边界回归测试](https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/mcts/tests/test_unizero_replay_boundaries.py)
 
 ## 截至 2026-12-03 的同预算结果
 
@@ -54,7 +62,7 @@ MsPacman 单帧缺少鬼移动方向与之前的动作信息。模型读到当�
 </tbody>
 </table>
 
-相邻平滑在数值往返测试中把标量 40 的解码结果由 33.40 校正到 40.00，实跑组在当前窗口仍然落后。TD30 的两组在 0.5–0.7M 的窗口均分为 986、1,018，对应 TD5 组为 2,246、2,102。较弱组已停在可恢复断点。已有较长期数据的对齐决策历史组在 3.8M 为 2,187，原分/10 TD5 在 1.8M 为 2,398。窗口结果来自单个训练种子，后续仍需看 4–6M、6–8M、8–10M 三段和独立种子。[标量投影测试](https://github.com/opendilab/LightZero/blob/main/lzero/policy/tests/test_scalar_target_smoothing.py)
+相邻平滑在数值往返测试中把标量 40 的解码结果由 33.40 校正到 40.00，实跑组在当前窗口仍然落后。TD30 的两组在 0.5–0.7M 的窗口均分为 986、1,018，对应 TD5 组为 2,246、2,102。较弱组已停在可恢复断点。已有较长期数据的对齐决策历史组在 3.8M 为 2,187，原分/10 TD5 在 1.8M 为 2,398。窗口结果来自单个训练种子，后续仍需看 4–6M、6–8M、8–10M 三段和独立种子。[标量投影测试](https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/policy/tests/test_scalar_target_smoothing.py)
 
 Qbert 的 history TD5 在 0.5M、0.7M、0.9M 分别为 **9,950、15,075、15,067**。同批 MuZero MsPacman 基线到 0.5M 用时约 9.4 h，2.7M 的三局均分为 1,857。历史 MuZero 另一条曲线在 5.70M 为三局均分 3,087。MuZero 使用四帧灰度、1M 回放、0.25 replay ratio，递归预测状态直接接受策略与价值监督。对比分数时保留各自的帧栈、更新预算和评估局数。
 
@@ -75,7 +83,7 @@ Qbert 的 history TD5 在 0.5M、0.7M、0.9M 分别为 **9,950、15,075、15,067
 </tbody>
 </table>
 
-三款游戏均核对了每根完整提交 25/50 次访问。Breakout 取自未训练权重的短轨迹，六个种子的前 160 次决策都选了 NOOP。该次长训在 100k 步开始正式评估。三款游戏均已验证保留激活与并发宽度 4 配方能从非零断点恢复，完整 10M 学习曲线和总训练时间仍在积累。[并行搜索原理与测量命令](unizero_pong_parallel_search_zh.md)
+三款游戏均核对了每根完整提交 25/50 次访问。Breakout 取自未训练权重的短轨迹，六个种子的前 160 次决策都选了 NOOP。该次长训从零步 checkpoint 恢复后直接采集，首次正式评估安排在 100k 步。三组首个非零 checkpoint 均已在 CPU 上加载，核对了模型、目标网络、优化器和计数。完整 10M 学习曲线和总训练时间仍在积累。[并行搜索原理与测量命令](unizero_pong_parallel_search_zh.md)
 
 ## 复现实验与恢复
 
