@@ -64,8 +64,8 @@ h2 { margin: 0 0 16px; font-size: 1rem; letter-spacing: .04em; }
 
 .squares {
   display: grid;
-  grid-template-columns: repeat(9, minmax(0, 1fr));
-  grid-template-rows: repeat(10, minmax(0, 1fr));
+  grid-template-columns: repeat(var(--files, 9), minmax(0, 1fr));
+  grid-template-rows: repeat(var(--ranks, 10), minmax(0, 1fr));
 }
 
 .square {
@@ -105,6 +105,34 @@ h2 { margin: 0 0 16px; font-size: 1rem; letter-spacing: .04em; }
   border-radius: 50%;
   background: #537c5b;
 }
+
+.board[data-game="chess"] { border-radius: 10px; border-color: #577065; }
+.board[data-game="chess"] .square.recent { border-radius: 0; background: #edc94865; }
+.board[data-game="chess"] .square.selected { background: #edc9488c; }
+.board[data-game="chess"] .square.target::after { background: #253f3ad2; }
+.board[data-game="chess"] .piece {
+  display: block;
+  width: 82%;
+  height: auto;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  pointer-events: none;
+  filter: drop-shadow(0 2px 2px #18262945);
+}
+
+dialog {
+  padding: 22px;
+  color: inherit;
+  background: #fffbf2;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+dialog::backdrop { background: #16201d54; }
+#promotion-options { display: flex; gap: 8px; margin-bottom: 16px; }
+.secondary { border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; background: #fffdf8; cursor: pointer; }
+.secondary:hover { border-color: var(--forest); }
 
 .sidebar { display: grid; gap: 22px; padding-top: 36px; }
 .settings, .record { padding: 20px; background: #fffbf2; border: 1px solid var(--line); border-radius: 12px; }

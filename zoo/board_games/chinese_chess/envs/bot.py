@@ -1,18 +1,12 @@
 """Seedable Xiangqi opponents with bounded search."""
 
-from dataclasses import dataclass
-from typing import List
+from typing import List, Optional
 
 import numpy as np
 
+from zoo.board_games.bot_search import Difficulty, choose_move
+
 from .xiangqi import BLACK, CANNON, COLS, HORSE, PAWN, RED, ROWS, Move, XiangqiState
-
-
-@dataclass(frozen=True)
-class Difficulty:
-    depth: int
-    node_limit: int
-    random_move_probability: float = 0.0
 
 
 BOT_DIFFICULTIES = {
@@ -23,8 +17,6 @@ BOT_DIFFICULTIES = {
 }
 
 _MATERIAL = (0, 10000, 200, 200, 420, 900, 450, 100)
-_MATE = 100_000
-_INFINITY = _MATE + 1
 _SQUARES = np.arange(ROWS * COLS)
 
 
@@ -53,7 +45,7 @@ def _position_score(state: XiangqiState) -> int:
     return int(_PIECE_SQUARE_SCORES[pieces + PAWN, _SQUARES].sum()) * state.turn
 
 
-def _ordered_moves(state: XiangqiState, moves: List[Move]) -> List[Move]:
+def _ordered_moves(state: XiangqiState, moves: Optional[List[Move]] = None) -> List[Move]:
     board = state.board.reshape(-1)
 
     def capture_priority(move: Move) -> int:
@@ -61,48 +53,13 @@ def _ordered_moves(state: XiangqiState, moves: List[Move]) -> List[Move]:
         captured = abs(int(board[destination]))
         return 10 * _MATERIAL[captured] - _MATERIAL[abs(int(board[source]))] if captured else 0
 
-    return sorted(moves, key=capture_priority, reverse=True)
+    return sorted(state.legal_moves() if moves is None else moves, key=capture_priority, reverse=True)
 
 
-class _NodeLimitReached(Exception):
-    """The next iteration could not finish within the configured search budget."""
-
-
-class _Search:
-    def __init__(self, node_limit: int, max_ply: int, root_ply: int) -> None:
-        self.nodes_left = node_limit
-        self.max_ply = max_ply
-        self.root_ply = root_ply
-
-    def negamax(self, state: XiangqiState, depth: int, alpha: int, beta: int) -> int:
-        if self.nodes_left == 0:
-            raise _NodeLimitReached
-        self.nodes_left -= 1
-        result = state.result(self.max_ply)
-        if result.done:
-            return (result.winner * state.turn) * (_MATE - (state.ply - self.root_ply))
-        if depth == 0:
-            return _position_score(state)
-        score = -_INFINITY
-        for move in _ordered_moves(state, state.legal_moves()):
-            child = state.copy()
-            child.push(move)
-            score = max(score, -self.negamax(child, depth - 1, -beta, -alpha))
-            alpha = max(alpha, score)
-            if alpha >= beta:
-                break
-        return score
-
-    def root(self, state: XiangqiState, moves: List[Move], depth: int) -> Move:
-        best_score = -_INFINITY
-        best_move = moves[0]
-        for move in moves:
-            child = state.copy()
-            child.push(move)
-            score = -self.negamax(child, depth - 1, -_INFINITY, -best_score)
-            if score > best_score:
-                best_score, best_move = score, move
-        return best_move
+def _child(state: XiangqiState, move: Move) -> XiangqiState:
+    child = state.copy()
+    child.push(move)
+    return child
 
 
 class XiangqiBot:
@@ -118,19 +75,12 @@ class XiangqiBot:
     def choose_move(self, state: XiangqiState, rng: np.random.Generator, max_ply: int = 500) -> Move:
         if state.result(max_ply).done:
             raise ValueError('cannot choose a move after the game ends')
-        moves = state.legal_moves()
-        if self.settings.depth == 0 or rng.random() < self.settings.random_move_probability:
-            return moves[int(rng.integers(len(moves)))]
 
-        # Shuffle equal-priority moves so different seeds can explore different openings.
-        moves = _ordered_moves(state, [moves[index] for index in rng.permutation(len(moves))])
-        best = moves[0]
-        search = _Search(self.settings.node_limit, max_ply, state.ply)
-        for depth in range(1, self.settings.depth + 1):
-            try:
-                best = search.root(state, moves, depth)
-            except _NodeLimitReached:
-                break
-            moves.remove(best)
-            moves.insert(0, best)
-        return best
+        def terminal(position):
+            result = position.result(max_ply)
+            return result.winner * position.turn if result.done else None
+
+        return choose_move(
+            state, state.legal_moves(), rng, self.settings,
+            child=_child, ordered=_ordered_moves, evaluate=_position_score, terminal=terminal,
+        )

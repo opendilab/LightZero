@@ -1,104 +1,15 @@
-"""Evaluate a MuZero or UniZero checkpoint against a seeded Xiangqi bot."""
+"""Evaluate a MuZero or UniZero Xiangqi checkpoint."""
 
-import argparse
-from collections import Counter
-import json
-from pathlib import Path
-from typing import List
+from functools import partial
 
-import numpy as np
-
-from .checkpoint_player import CHECKPOINT_ALGORITHMS, CheckpointPlayer
-from ..envs.bot import BOT_DIFFICULTIES
+from zoo.board_games.entry.evaluate_bot import evaluate_seed as _evaluate_seed, main as evaluate, summarize
 from ..envs.chinese_chess_env import ChineseChessEnv
 
-
-def evaluate_seed(
-    player: CheckpointPlayer,
-    seed: int,
-    episodes: int,
-    parallel: int,
-    difficulty: str,
-    side: str = 'both',
-    max_plies: int = 500,
-) -> List[int]:
-    """Play complete games from the standard opening and return outcomes in seed order."""
-    outcomes = []
-    for start in range(0, episodes, parallel):
-        environments = {}
-        sides = {}
-        ready = {}
-        completed = {}
-        for slot, index in enumerate(range(start, min(start + parallel, episodes))):
-            env = ChineseChessEnv(dict(bot_difficulty=difficulty, max_episode_steps=max_plies))
-            game_seed = np.random.SeedSequence([seed, index]).generate_state(1)[0]
-            env.seed(int(game_seed))
-            player.reset(slot)
-            observations = env.reset()
-            sides[slot] = 2 if side == 'black' or (side == 'both' and index % 2) else 1
-            environments[slot] = env
-            if sides[slot] == 2:
-                opening = env.step(env.bot_action())
-                if opening.done:
-                    completed[slot] = 0
-                    continue
-                observations = opening.obs
-            ready[slot] = observations
-
-        while ready:
-            next_ready = {}
-            for slot, action in player.actions(ready).items():
-                env = environments[slot]
-                transition = env.step(action)
-                if not transition.done:
-                    transition = env.step(env.bot_action())
-                if transition.done:
-                    _, winner = env.get_done_winner()
-                    completed[slot] = 0 if winner == -1 else 1 if winner == sides[slot] else -1
-                else:
-                    next_ready[slot] = transition.obs
-            ready = next_ready
-        outcomes.extend(completed[slot] for slot in environments)
-    return outcomes
+evaluate_seed = partial(_evaluate_seed, env_factory=ChineseChessEnv)
 
 
-def summarize(outcomes: List[int]) -> dict:
-    counts = Counter(outcomes)
-    return dict(
-        episodes=len(outcomes),
-        wins=counts[1],
-        draws=counts[0],
-        losses=counts[-1],
-        mean_return=sum(outcomes) / len(outcomes),
-    )
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('algorithm', choices=CHECKPOINT_ALGORITHMS)
-    parser.add_argument('checkpoint', type=Path)
-    parser.add_argument('--bot-difficulty', choices=BOT_DIFFICULTIES, default='easy')
-    parser.add_argument('--seeds', type=int, nargs='+', default=[21_000, 21_001, 21_002])
-    parser.add_argument('--episodes', type=int, default=100, help='complete games per seed')
-    parser.add_argument('--parallel', type=int, default=8, help='games in one inference batch')
-    parser.add_argument('--side', choices=('red', 'black', 'both'), default='both')
-    parser.add_argument('--max-plies', type=int, default=500)
-    parser.add_argument('--simulations', type=int, default=None)
-    parser.add_argument('--device', default='cpu')
-    args = parser.parse_args()
-    if min(args.episodes, args.parallel, args.max_plies) < 1 or min(args.seeds) < 0:
-        parser.error('episodes, parallel and max-plies must be positive. Seeds must be non-negative.')
-
-    player = CheckpointPlayer(
-        args.algorithm, args.checkpoint, slots=min(args.episodes, args.parallel),
-        simulations=args.simulations, device=args.device,
-    )
-    outcomes = []
-    for seed in args.seeds:
-        results = evaluate_seed(player, seed, args.episodes, args.parallel, args.bot_difficulty, args.side, args.max_plies)
-        outcomes.extend(results)
-        print(json.dumps(dict(seed=seed, **summarize(results))), flush=True)
-    print(json.dumps(dict(total=summarize(outcomes))), flush=True)
+def main():
+    evaluate('chinese_chess', ChineseChessEnv)
 
 
 if __name__ == '__main__':

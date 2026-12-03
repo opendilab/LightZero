@@ -3,14 +3,20 @@
 const files = "abcdefghi";
 const redPieces = ["", "帅", "仕", "相", "马", "车", "炮", "兵"];
 const blackPieces = ["", "将", "士", "象", "馬", "車", "砲", "卒"];
-const sideNames = {red: "红方", black: "黑方"};
+const chessLabels = ["", "兵", "马", "象", "车", "后", "王"];
+const chessImages = ["", "pawn", "knight", "bishop", "rook", "queen", "king"];
+const promotionLabels = {q: "后", r: "车", b: "象", n: "马"};
+const sideNames = {red: "红方", black: "黑方", white: "白方"};
 const squares = document.getElementById("squares");
+const boardElement = squares.closest(".board");
 const statusElement = document.getElementById("status");
 const opponent = document.getElementById("opponent");
 const side = document.getElementById("side");
 const start = document.getElementById("start");
 const historyTable = document.getElementById("history");
+const promotion = document.getElementById("promotion");
 
+let settings;
 let game = null;
 let selected = null;
 let busy = false;
@@ -66,6 +72,18 @@ function drawLines() {
   context.fillText("漢 界", 524, 402);
 }
 
+function drawChessboard() {
+  const canvas = document.getElementById("lines");
+  canvas.width = canvas.height = 800;
+  const context = canvas.getContext("2d");
+  for (let row = 0; row < 8; row++) {
+    for (let column = 0; column < 8; column++) {
+      context.fillStyle = (row + column) % 2 ? "#68907e" : "#e9e0c8";
+      context.fillRect(column * 100, row * 100, 100, 100);
+    }
+  }
+}
+
 async function request(url, data) {
   const options = data === undefined ? {} : {
     method: "POST",
@@ -104,32 +122,44 @@ function render() {
   statusElement.textContent = error || (busy ? "对手正在思考…" :
     game.winner ? finished : `${sideNames[game.player]}走棋 · 你执${sideNames[game.human]}`);
 
-  const flipped = game.human === "black";
+  const flipped = game.human === settings.colors[1];
+  const ranks = game.board.length;
+  const columns = game.board[0].length;
+  const chess = settings.game === "chess";
+  boardElement.style.aspectRatio = `${columns} / ${ranks}`;
+  squares.style.setProperty("--files", columns);
+  squares.style.setProperty("--ranks", ranks);
   const legal = game.legal_moves;
   const lastMove = game.history.at(-1);
   const focus = document.activeElement?.dataset.square;
   const cells = [];
-  for (let index = 0; index < 90; index++) {
-    const visualRow = Math.floor(index / 9);
-    const row = flipped ? visualRow : 9 - visualRow;
-    const column = flipped ? 8 - index % 9 : index % 9;
-    const coordinate = files[column] + row;
+  for (let index = 0; index < ranks * columns; index++) {
+    const visualRow = Math.floor(index / columns);
+    const row = flipped ? visualRow : ranks - 1 - visualRow;
+    const column = flipped ? columns - 1 - index % columns : index % columns;
+    const coordinate = files[column] + (row + (chess ? 1 : 0));
     const signed = game.board[row][column];
-    const character = signed > 0 ? redPieces[signed] : blackPieces[-signed];
+    const character = chess ? chessLabels[Math.abs(signed)] : signed > 0 ? redPieces[signed] : blackPieces[-signed];
+    const color = settings.colors[signed < 0 ? 1 : 0];
     const cell = document.createElement("button");
     cell.type = "button";
     cell.className = "square";
     cell.dataset.square = coordinate;
     cell.setAttribute("aria-pressed", String(selected === coordinate));
-    cell.setAttribute("aria-label", character ? `${coordinate} ${signed > 0 ? "红" : "黑"}${character}` : coordinate);
+    cell.setAttribute("aria-label", character ? `${coordinate} ${sideNames[color]}${character}` : coordinate);
     cell.classList.toggle("selected", selected === coordinate);
-    cell.classList.toggle("target", Boolean(selected && legal.includes(selected + coordinate)));
+    cell.classList.toggle("target", Boolean(selected && legal.some(move => move.startsWith(selected + coordinate))));
     cell.classList.toggle("playable", legal.some(move => move.startsWith(coordinate)));
     cell.classList.toggle("recent", lastMove?.includes(coordinate) ?? false);
     if (character) {
-      const piece = document.createElement("span");
-      piece.className = signed > 0 ? "piece red" : "piece black";
-      piece.textContent = character;
+      const piece = document.createElement(settings.piece_images ? "img" : "span");
+      piece.className = `piece ${color}`;
+      if (settings.piece_images) {
+        piece.alt = "";
+        piece.src = `pieces/${chessImages[Math.abs(signed)]}_${color}.png`;
+      } else {
+        piece.textContent = character;
+      }
       cell.append(piece);
     }
     cells.push(cell);
@@ -161,13 +191,33 @@ async function selectSquare(event) {
   if (busy || !game || game.winner) return;
   const coordinate = event.target.closest(".square")?.dataset.square;
   if (!coordinate) return;
-  const move = selected && selected + coordinate;
-  if (!move || !game.legal_moves.includes(move)) {
+  const moves = selected ? game.legal_moves.filter(move => move.startsWith(selected + coordinate)) : [];
+  if (moves.length === 0) {
     selected = selected !== coordinate && game.legal_moves.some(item => item.startsWith(coordinate)) ?
       coordinate : null;
     render();
     return;
   }
+  if (moves.length === 1) {
+    await submitMove(moves[0]);
+  } else {
+    const buttons = moves.map(move => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "secondary";
+      button.textContent = promotionLabels[move.at(-1)];
+      button.addEventListener("click", () => {
+        promotion.close();
+        submitMove(move);
+      });
+      return button;
+    });
+    document.getElementById("promotion-options").replaceChildren(...buttons);
+    promotion.showModal();
+  }
+}
+
+async function submitMove(move) {
   busy = true;
   error = "";
   selected = null;
@@ -184,7 +234,6 @@ async function selectSquare(event) {
 }
 
 async function init() {
-  drawLines();
   document.getElementById("new-game").addEventListener("submit", newGame);
   squares.addEventListener("click", selectSquare);
   squares.addEventListener("keydown", event => {
@@ -194,7 +243,15 @@ async function init() {
     }
   });
   try {
-    const options = await request("api/options");
+    settings = await request("api/options");
+    document.title = `${settings.title} · LightZero`;
+    document.getElementById("game-title").textContent = settings.title;
+    boardElement.dataset.game = settings.game;
+    if (settings.game === "chess") drawChessboard();
+    else drawLines();
+    for (const color of settings.colors) side.append(new Option(sideNames[color], color));
+    document.getElementById("first-side").textContent = sideNames[settings.colors[0]];
+    document.getElementById("second-side").textContent = sideNames[settings.colors[1]];
     const addGroup = (label, entries) => {
       if (entries.length === 0) return;
       const group = document.createElement("optgroup");
@@ -202,8 +259,8 @@ async function init() {
       for (const entry of entries) group.append(new Option(entry.label, entry.id));
       opponent.append(group);
     };
-    addGroup("内置 Bot", options.bots);
-    addGroup("训练模型", options.checkpoints);
+    addGroup("内置 Bot", settings.bots);
+    addGroup("训练模型", settings.checkpoints);
     opponent.value = "easy";
     await newGame();
   } catch (failure) {

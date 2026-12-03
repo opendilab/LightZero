@@ -148,6 +148,9 @@ class ChineseChessEnv(BaseEnv):
     def board(self) -> np.ndarray:
         return self._state.board
 
+    def board_matrix(self) -> np.ndarray:
+        return self.board
+
     def _physical_to_canonical_action(self, action: int) -> int:
         return action if self._state.turn == RED else mirror_action(action)
 

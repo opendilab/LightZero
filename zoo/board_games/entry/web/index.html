@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>中国象棋 · LightZero</title>
+  <title>棋类对弈 · LightZero</title>
   <link rel="stylesheet" href="style.css">
   <script src="board.js" defer></script>
 </head>
 <body>
   <header class="masthead">
     <div class="brand">LightZero</div>
-    <h1>中国象棋</h1>
+    <h1 id="game-title">棋类对弈</h1>
   </header>
   <main class="workspace">
     <section class="play-area" aria-label="棋局">
@@ -27,10 +27,7 @@
           <label for="opponent">对手</label>
           <select id="opponent" required></select>
           <label for="side">执棋</label>
-          <select id="side">
-            <option value="red">红方</option>
-            <option value="black">黑方</option>
-          </select>
+          <select id="side" required></select>
           <button type="submit" class="primary" id="start" disabled>开始新局</button>
         </form>
       </section>
@@ -39,7 +36,7 @@
         <div class="moves">
           <table>
             <thead>
-              <tr><th scope="col">回合</th><th scope="col">红方</th><th scope="col">黑方</th></tr>
+              <tr><th scope="col">回合</th><th scope="col" id="first-side"></th><th scope="col" id="second-side"></th></tr>
             </thead>
             <tbody id="history"></tbody>
           </table>
@@ -47,5 +44,10 @@
       </section>
     </aside>
   </main>
+  <dialog id="promotion" aria-labelledby="promotion-title">
+    <h2 id="promotion-title">选择升变棋子</h2>
+    <div id="promotion-options"></div>
+    <form method="dialog"><button class="secondary">取消</button></form>
+  </dialog>
 </body>
 </html>
