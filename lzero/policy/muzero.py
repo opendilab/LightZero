@@ -615,8 +615,9 @@ class MuZeroPolicy(Policy):
 
         if self._cfg.multi_gpu:
             self.sync_gradients(self._learn_model)
-        total_grad_norm_before_clip = torch.nn.utils.clip_grad_norm_(self._learn_model.parameters(),
-                                                                     self._cfg.grad_clip_value)
+        total_grad_norm_before_clip = torch.nn.utils.clip_grad_norm_(
+            self._learn_model.parameters(), self._cfg.grad_clip_value, error_if_nonfinite=True,
+        )
         self._optimizer.step()
         if self._cfg.piecewise_decay_lr_scheduler:
             self.lr_scheduler.step()
@@ -757,7 +758,10 @@ class MuZeroPolicy(Policy):
 
             pred_values = self.value_inverse_scalar_transform_handle(pred_values).detach().cpu().numpy()
             latent_state_roots = latent_state_roots.detach().cpu().numpy()
-            policy_logits = policy_logits.detach().cpu().numpy().tolist()
+            policy_logits = policy_logits.detach().cpu().numpy()
+            if not np.isfinite(policy_logits).all() or not np.isfinite(pred_values).all():
+                raise FloatingPointError('MuZero collector received a non-finite root prediction')
+            policy_logits = policy_logits.tolist()
 
             legal_actions = [np.nonzero(action_mask[j])[0].tolist() for j in range(active_collect_env_num)]
             if not self._cfg.collect_with_pure_policy:

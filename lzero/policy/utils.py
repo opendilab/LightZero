@@ -656,13 +656,21 @@ def select_action(visit_counts: np.ndarray,
         - action_pos (:obj:`np.int64`): The selected action position (index).
         - visit_count_distribution_entropy (:obj:`np.ndarray`): The entropy of the visit count distribution.
     """
-    action_probs = [visit_count_i ** (1 / temperature) for visit_count_i in visit_counts]
-    action_probs = [x / sum(action_probs) for x in action_probs]
+    counts = np.asarray(visit_counts, dtype=np.float64)
+    if not counts.size:
+        raise ValueError('action selection requires at least one visit count')
+    highest = counts.max()
+    if highest == 0:
+        action_probs = np.full(counts.size, 1.0 / counts.size)
+    else:
+        # Scaling before exponentiation keeps the largest weight at one.
+        action_probs = np.power(counts / highest, 1 / temperature)
+        action_probs /= action_probs.sum()
 
     if deterministic:
-        action_pos = np.argmax([v for v in visit_counts])
+        action_pos = np.argmax(counts)
     else:
-        action_pos = np.random.choice(len(visit_counts), p=action_probs)
+        action_pos = np.random.choice(counts.size, p=action_probs)
 
     visit_count_distribution_entropy = entropy(action_probs, base=2)
     return action_pos, visit_count_distribution_entropy
