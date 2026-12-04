@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from zoo.board_games.entry.warm_start import warm_start_muzero
+from zoo.board_games.entry.warm_start import warm_start
 
 from ..envs.action_encoding import mirror_action, move_to_action
 from ..envs.bot import BOT_DIFFICULTIES, XiangqiBot
@@ -46,7 +46,7 @@ def generate(args) -> None:
 def pretrain(args) -> None:
     from ..envs.chinese_chess_env import ChineseChessEnv
 
-    warm_start_muzero(args, 'chinese_chess', ChineseChessEnv())
+    warm_start(args, 'chinese_chess', ChineseChessEnv())
 
 
 def main() -> None:
