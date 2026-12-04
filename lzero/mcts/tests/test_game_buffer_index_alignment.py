@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 from easydict import EasyDict
 
+from lzero.mcts.buffer import game_buffer_muzero
 from lzero.mcts.buffer.game_buffer_muzero import MuZeroGameBuffer
 
 
@@ -43,6 +44,30 @@ def _make_buffer() -> MuZeroGameBuffer:
         ),
     ))
     return MuZeroGameBuffer(cfg)
+
+
+@pytest.mark.parametrize('can_bootstrap', [True, False])
+def test_muzero_bootstraps_only_valid_observations(monkeypatch, can_bootstrap):
+    monkeypatch.setattr('torch.cuda.is_available', lambda: False)
+    buffer = _make_buffer()
+    buffer._cfg.update(use_root_value=False, device='cpu', mini_infer_size=8, discount_factor=0.5, num_unroll_steps=2)
+    buffer._cfg.model.model_type = 'mlp'
+    monkeypatch.setattr(game_buffer_muzero, 'inverse_scalar_transform', lambda values, support: values)
+    calls = []
+
+    def inference(observations):
+        calls.append(observations.shape[0])
+        assert observations.isfinite().all()
+        return SimpleNamespace(value=observations)
+
+    padding = np.full((1, 1), np.nan, dtype=np.float32)
+    observation = np.ones((1, 1), dtype=np.float32) if can_bootstrap else padding
+    context = [[observation, padding, padding], [can_bootstrap, False, False], [0], [[0.0, 1.0]],
+               [], [2], [1, 1, 1], [], [[-1, -1]]]
+    rewards, values = buffer._compute_target_reward_value(context, SimpleNamespace(initial_inference=inference))
+    assert calls == ([1] if can_bootstrap else [])
+    np.testing.assert_allclose(rewards, [[0.0, 1.0, 0.0]])
+    np.testing.assert_allclose(values, [[0.5 if can_bootstrap else 0.0, 1.0, 0.0]])
 
 
 @pytest.mark.unittest
