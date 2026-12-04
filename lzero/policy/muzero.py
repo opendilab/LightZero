@@ -467,9 +467,8 @@ class MuZeroPolicy(Policy):
         policy_loss = cross_entropy_loss(policy_logits, target_policy[:, 0])
         value_loss = cross_entropy_loss(value, target_value_categorical[:, 0])
 
-        prob = torch.softmax(policy_logits, dim=-1)
-        entropy = -(prob * prob.log()).sum(-1)
-        policy_entropy_loss = -entropy
+        # Compute entropy with log-softmax so underflowed probabilities are safe.
+        policy_entropy_loss = -cross_entropy_loss(policy_logits, policy_logits.softmax(dim=-1))
 
         reward_loss = torch.zeros(self._cfg.batch_size, device=self._cfg.device)
         consistency_loss = torch.zeros(self._cfg.batch_size, device=self._cfg.device)
@@ -537,9 +536,7 @@ class MuZeroPolicy(Policy):
             policy_loss += cross_entropy_loss(policy_logits, target_policy[:, step_k + 1])
 
             # Here we take the hypothetical step k = step_k + 1
-            prob = torch.softmax(policy_logits, dim=-1)
-            entropy = -(prob * prob.log()).sum(-1)
-            policy_entropy_loss += -entropy
+            policy_entropy_loss -= cross_entropy_loss(policy_logits, policy_logits.softmax(dim=-1))
 
             target_normalized_visit_count = target_policy[:, step_k + 1]
 
