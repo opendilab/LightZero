@@ -49,7 +49,7 @@ The search returns the best move from the last completed depth. Seeds control ra
 
 ### Warm-start MuZero from bot games
 
-Generate complete games from the standard opening, then train on the teacher's moves and recorded outcomes with the MuZero learner.
+Generate complete games from the standard opening, then train on the teacher's moves and recorded outcomes. Pass `--algorithm unizero` to the `train` subcommand to warm-start a UniZero model. [Warm-start and evaluation guide](../README.md)
 
 ```bash
 python -m zoo.board_games.chinese_chess.entry.pretrain_from_bot generate data/chinese_chess/teacher.jsonl \
@@ -57,8 +57,7 @@ python -m zoo.board_games.chinese_chess.entry.pretrain_from_bot generate data/ch
 python -m zoo.board_games.chinese_chess.entry.pretrain_from_bot train data/chinese_chess/teacher.jsonl \
     data/chinese_chess/warmup/muzero.pth.tar --device cuda
 python -m zoo.board_games.chinese_chess.entry.train_bot muzero \
-    --checkpoint data/chinese_chess/warmup/muzero.pth.tar --bot-difficulty easy \
-    --num-res-blocks 2 --num-channels 32
+    --init-weights data/chinese_chess/warmup/muzero.pth.tar --bot-difficulty easy
 ```
 
 ## MDP definition

@@ -31,6 +31,8 @@ Either algorithm accepts either size. The evaluator uses the same board size as 
 
 Use `--replay-ratio 0.04` to scale learner updates with the number of collected decisions when game lengths vary. This option replaces `--update-per-collect` for that run.
 
+Use `--game go9` or `--game go19` with the shared pretraining entry. Train and evaluate each size with its own checkpoint. [Warm-start and evaluation guide](../README.md)
+
 ## Play in the browser
 
 ```bash

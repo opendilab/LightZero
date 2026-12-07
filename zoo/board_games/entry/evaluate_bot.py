@@ -97,11 +97,23 @@ def main(game, env_factory, colors=('red', 'black'), max_plies=500, *, parents=(
         simulations=args.simulations, device=args.device, game=game,
     )
     outcomes = []
+    by_side = {color: [] for color in colors} if args.side == 'both' else {}
     for seed in args.seeds:
         results = evaluate_seed(
             player, seed, args.episodes, args.parallel, args.bot_difficulty, args.side, args.max_plies,
             env_factory=env_factory, colors=colors,
         )
         outcomes.extend(results)
-        print(json.dumps(dict(seed=seed, **summarize(results))), flush=True)
-    print(json.dumps(dict(total=summarize(outcomes))), flush=True)
+        report = dict(seed=seed, **summarize(results))
+        if by_side:
+            report['by_side'] = {}
+            for index, color in enumerate(colors):
+                side_results = results[index::2]
+                if side_results:
+                    by_side[color].extend(side_results)
+                    report['by_side'][color] = summarize(side_results)
+        print(json.dumps(report), flush=True)
+    report = dict(total=summarize(outcomes))
+    if by_side:
+        report['by_side'] = {color: summarize(results) for color, results in by_side.items() if results}
+    print(json.dumps(report), flush=True)

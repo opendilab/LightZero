@@ -18,7 +18,7 @@ from lzero.worker import MuZeroCollector as Collector
 from lzero.worker import MuZeroEvaluator as Evaluator
 from tensorboardX import SummaryWriter
 
-from .utils import calculate_update_per_collect, random_collect
+from .utils import calculate_update_per_collect, initialize_policy_weights, random_collect
 
 
 def train_muzero(
@@ -68,7 +68,9 @@ def train_muzero(
     else:
         cfg.policy.device = 'cpu'
 
-    cfg = compile_config(cfg, seed=seed, env=None, auto=True, create_cfg=create_cfg, save_cfg=True)
+    cfg = compile_config(
+        cfg, seed=seed, env=None, auto=True, create_cfg=create_cfg, save_cfg=True, renew_dir=cfg.get('renew_dir', True)
+    )
     # Create main components: env, policy
     env_fn, collector_env_cfg, evaluator_env_cfg = get_vec_env_setting(cfg.env)
     collector_env = create_env_manager(cfg.env.manager, [partial(env_fn, cfg=c) for c in collector_env_cfg])
@@ -95,7 +97,10 @@ def train_muzero(
 
     # load pretrained model
     if model_path is not None:
-        policy.learn_mode.load_state_dict(torch.load(model_path, map_location=cfg.policy.device))
+        if cfg.policy.get('load_weights_only', False):
+            initialize_policy_weights(policy, torch.load(model_path, map_location='cpu', weights_only=True))
+        else:
+            policy.learn_mode.load_state_dict(torch.load(model_path, map_location=cfg.policy.device))
 
     # Create worker components: learner, collector, evaluator, replay buffer, commander.
     tb_logger = SummaryWriter(os.path.join('./{}/log/'.format(cfg.exp_name), 'serial')) if get_rank() == 0 else None

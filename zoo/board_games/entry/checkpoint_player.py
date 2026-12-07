@@ -1,22 +1,18 @@
 """Inference-only loading and batched play for board-game checkpoints."""
 
-import json
 from pathlib import Path
 from typing import Dict, Mapping, Optional
 
 import numpy as np
 
-from zoo.board_games.training import CHECKPOINT_ALGORITHMS, load_game_config, model_metadata_name, sync_env_counts
+from zoo.board_games.training import CHECKPOINT_ALGORITHMS, load_game_config, read_model_metadata, sync_env_counts
+
 
 def _load_model_config(game: str, algorithm: str, path: Path, weights: Mapping, model) -> None:
-    for directory in (path.parent, path.parent.parent):
-        metadata = directory / model_metadata_name(game)
-        if metadata.is_file():
-            spec = json.loads(metadata.read_text(encoding='utf-8'))
-            if spec.get('game', game) != game or spec['algorithm'] != algorithm:
-                raise ValueError(f'{path.name} does not match the selected game and algorithm')
-            model.update(spec['model'])
-            return
+    metadata = read_model_metadata(path, game, algorithm)
+    if metadata is not None:
+        model.update(metadata)
+        return
 
     conv = weights.get('representation_network.conv.weight')
     if conv is not None:

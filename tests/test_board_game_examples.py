@@ -1,0 +1,68 @@
+import json
+import sys
+from functools import partial
+from http import HTTPStatus
+
+import pytest
+from ding.config import compile_config
+
+from zoo.board_games.entry import train_bot
+from zoo.board_games.entry.play_web import GameError, Games, GameSpec
+from zoo.board_games.entry.warm_start import _to_segment
+from zoo.board_games.training import BOT_LEVELS, load_game_config, make_game_env
+
+
+@pytest.mark.parametrize('game,shape,colors', [
+    ('chinese_chess', (10, 9), ('red', 'black')),
+    ('chess', (8, 8), ('white', 'black')),
+    ('go9', (9, 9), ('black', 'white')),
+    ('go19', (19, 19), ('black', 'white')),
+])
+def test_browser_ply_and_difficulty(game, shape, colors):
+    games = Games(GameSpec(game, game, colors, partial(make_game_env, game), 0), {}, simulations=2, device='cpu')
+    assert [bot['id'] for bot in games.options()['bots']] == list(BOT_LEVELS)
+    for difficulty in BOT_LEVELS:
+        first = games.create(dict(opponent=difficulty, side=colors[1], seed=4))
+        assert first['player'] == colors[1]
+        assert len(first['history']) == 1
+        assert (len(first['board']), len(first['board'][0])) == shape
+        move = next(move for move in first['legal_moves'] if move != 'pass')
+        with pytest.raises(GameError) as stale:
+            games.access(first['id'], dict(move=move, ply=0))
+        assert stale.value.status == HTTPStatus.CONFLICT
+        assert games.access(first['id']) == first
+        reply = games.access(first['id'], dict(move=move, ply=1))
+        assert reply['history'][:2] == [first['history'][0], move]
+        assert len(reply['history']) == 3
+
+
+def test_warm_start_validates_a_completed_game_and_keeps_the_teacher_policy():
+    env = make_game_env('go9')
+    config, create_config = load_game_config('go9', 'muzero')
+    config = compile_config(config, auto=True, create_cfg=create_config, save_cfg=False).policy
+    passes = [env.pass_action] * 2
+    record = dict(actions=passes, teacher_color=-1, teacher_actions=[0], outcome=1)
+    segment = _to_segment(env, record, config)
+    assert list(segment.action_segment) == [env.pass_action]
+    assert list(segment.reward_segment) == [1]
+    assert segment.child_visit_segment[0][0] == 1
+    with pytest.raises(ValueError, match='reported outcome'):
+        _to_segment(env, dict(record, outcome=-1), config)
+    with pytest.raises(ValueError, match='game ended'):
+        _to_segment(env, dict(actions=passes + [0], teacher_color=1, outcome=-1), config)
+
+
+def test_training_writes_metadata_before_the_learner_starts(tmp_path, monkeypatch):
+    run = tmp_path / 'experiment'
+    monkeypatch.setattr(sys, 'argv', ['train_bot', 'unizero', '--cpu', '--exp-name', str(run)])
+
+    def train(configs, **kwargs):
+        config, _ = configs
+        spec = json.loads((run / 'board_game_model.json').read_text(encoding='utf-8'))
+        assert config.renew_dir is False
+        assert spec['game'] == 'go19'
+        assert spec['algorithm'] == 'unizero'
+        assert spec['model']['observation_shape'] == [17, 19, 19]
+
+    monkeypatch.setattr(train_bot, '_trainer', lambda _: train)
+    train_bot.main('go19')

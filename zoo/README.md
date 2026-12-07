@@ -6,6 +6,8 @@ Each visualization shows a representative render, game state, or text interactio
 
 ### Board games and puzzles
 
+[Train, play, and evaluate the board-game opponents](board_games/README.md).
+
 | Environment | Visualization | Actions | Example |
 | --- | :---: | --- | --- |
 | [Tic-Tac-Toe](board_games/tictactoe/) | <img src="../assets/zoo/tic-tac-toe.webp" width="180" alt="A Tic-Tac-Toe board with X and O marks"> | Discrete | [MuZero against a bot](board_games/tictactoe/config/tictactoe_muzero_bot_mode_config.py) · [AlphaZero self-play](board_games/tictactoe/config/tictactoe_alphazero_sp_mode_config.py) |

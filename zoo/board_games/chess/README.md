@@ -31,6 +31,8 @@ python -m zoo.board_games.chess.entry.evaluate_bot muzero /path/to/checkpoint.pt
 
 Use `--smoke-test` for a CPU collection and learner check. A bot-mode environment step includes the agent move and the bot reply. A game ends on the automatic rules result or draws at the default 512-ply limit. Evaluation reports wins, draws, losses, and mean return. Switch the algorithm argument to `unizero` to use a UniZero checkpoint.
 
+Use the shared pretraining entry with `--game chess` to generate teacher games or load a JSONL dataset. [Warm-start and evaluation guide](../README.md)
+
 ## Browser play
 
 ```bash
@@ -39,4 +41,4 @@ python -m zoo.board_games.chess.entry.play_web \
     --checkpoint unizero=/path/to/unizero.pth.tar
 ```
 
-Open `http://127.0.0.1:8766`. Select a built-in difficulty or checkpoint and choose White or Black. The page flips the board for Black and offers all four promotion choices. The training entry writes model settings beside the checkpoints so the player can restore the original dimensions.
+Open `http://127.0.0.1:8766`. Select a built-in difficulty or checkpoint and choose White or Black. The page flips the board for Black and offers all four promotion choices. Omit both checkpoint options to play against built-in bots.

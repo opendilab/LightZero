@@ -1,11 +1,13 @@
 """Configuration shared by the MuZero and UniZero board-game examples."""
 
 from importlib import import_module
+import json
 
 from easydict import EasyDict
 
 CHECKPOINT_ALGORITHMS = ('muzero', 'unizero')
 BOT_LEVELS = ('random', 'easy', 'medium', 'hard')
+GAMES = ('chinese_chess', 'chess', 'go9', 'go19')
 
 
 def load_game_config(game, algorithm):
@@ -17,8 +19,40 @@ def load_game_config(game, algorithm):
     return module.load_config(algorithm)
 
 
+def make_game_env(game, options=None):
+    """Create a single-ply environment using the training observation layout."""
+    from ding.utils import ENV_REGISTRY
+
+    config, create_config = load_game_config(game, 'muzero')
+    for module_name in create_config.env.import_names:
+        import_module(module_name)
+    config.env.battle_mode = 'self_play_mode'
+    if options is not None:
+        config.env.update(options)
+    return ENV_REGISTRY.get(create_config.env.type)(config.env)
+
+
 def model_metadata_name(game):
     return 'xiangqi_model.json' if game == 'chinese_chess' else 'board_game_model.json'
+
+
+def read_model_metadata(checkpoint, game, algorithm):
+    """Find model settings beside a checkpoint or one directory above it."""
+    for directory in (checkpoint.parent, checkpoint.parent.parent):
+        path = directory / model_metadata_name(game)
+        if path.is_file():
+            spec = json.loads(path.read_text(encoding='utf-8'))
+            if spec.get('game', game) != game or spec['algorithm'] != algorithm:
+                raise ValueError(f'{checkpoint.name} does not match the selected game and algorithm')
+            return spec['model']
+    return None
+
+
+def write_model_metadata(directory, game, algorithm, model):
+    path = directory / model_metadata_name(game)
+    temporary = path.with_suffix('.tmp')
+    temporary.write_text(json.dumps(dict(game=game, algorithm=algorithm, model=model), indent=2) + '\n', encoding='utf-8')
+    temporary.replace(path)
 
 
 def sync_env_counts(config):

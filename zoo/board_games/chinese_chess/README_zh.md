@@ -47,9 +47,9 @@ python -m zoo.board_games.chinese_chess.entry.train_bot --help
 
 达到节点上限时使用上一轮完成搜索得到的最佳着法。种子控制随机走棋和同分着法的选择。搜索预算和走法排序参考了 [Pikafish](https://github.com/official-pikafish/Pikafish)、[Fairy-Stockfish](https://github.com/fairy-stockfish/Fairy-Stockfish) 和 [象棋巫师轻量版](https://github.com/xqbase/xqwlight)。
 
-### 用 Bot 对局预训练 MuZero
+### 用 Bot 对局预训练 MuZero 或 UniZero
 
-从标准开局生成完整棋局，再用 MuZero learner 学习教师着法和对局结果。将预训练 checkpoint 传给在线训练入口，继续对初级 Bot 训练。
+从标准开局生成完整棋局，学习教师着法和对局结果。在线训练用 `--init-weights` 加载模型并重新初始化优化器。给预训练的 `train` 子命令加 `--algorithm unizero` 可训练 UniZero。 [教师数据和评估说明](../README.md)
 
 ```bash
 python -m zoo.board_games.chinese_chess.entry.pretrain_from_bot generate data/chinese_chess/teacher.jsonl \
@@ -57,8 +57,7 @@ python -m zoo.board_games.chinese_chess.entry.pretrain_from_bot generate data/ch
 python -m zoo.board_games.chinese_chess.entry.pretrain_from_bot train data/chinese_chess/teacher.jsonl \
     data/chinese_chess/warmup/muzero.pth.tar --device cuda
 python -m zoo.board_games.chinese_chess.entry.train_bot muzero \
-    --checkpoint data/chinese_chess/warmup/muzero.pth.tar --bot-difficulty easy \
-    --num-res-blocks 2 --num-channels 32
+    --init-weights data/chinese_chess/warmup/muzero.pth.tar --bot-difficulty easy
 ```
 
 ## MDP 定义

@@ -2,13 +2,19 @@
 
 import argparse
 from datetime import datetime
-import json
 import math
 import os
 from pathlib import Path
 from typing import Any, Optional
 
-from zoo.board_games.training import BOT_LEVELS, CHECKPOINT_ALGORITHMS, load_game_config, model_metadata_name, sync_env_counts
+from zoo.board_games.training import (
+    BOT_LEVELS,
+    CHECKPOINT_ALGORITHMS,
+    load_game_config,
+    read_model_metadata,
+    sync_env_counts,
+    write_model_metadata,
+)
 
 
 def _trainer(algorithm: str):
@@ -52,7 +58,9 @@ def _parser(algorithms, default_difficulty: Optional[str], parents) -> argparse.
     parser.add_argument('--num-res-blocks', type=int, default=None)
     parser.add_argument('--num-channels', type=int, default=None)
     parser.add_argument('--exp-name', default=None)
-    parser.add_argument('--checkpoint', type=Path, help='initialize from a local LightZero checkpoint')
+    checkpoints = parser.add_mutually_exclusive_group()
+    checkpoints.add_argument('--checkpoint', type=Path, help='load a local learner checkpoint')
+    checkpoints.add_argument('--init-weights', type=Path, help='start with checkpoint weights and a fresh optimizer')
     parser.add_argument('--cpu', action='store_true', help='disable CUDA')
     parser.add_argument('--smoke-test', action='store_true', help='apply a tiny startup-only configuration')
     return parser
@@ -72,9 +80,21 @@ def main(game: str, default_difficulty: Optional[str] = None, *, parents=()) -> 
     segment_options = (args.eval_simulations, args.eval_interval_envsteps, args.keep_checkpoints)
     if args.algo != 'unizero' and any(value is not None for value in segment_options):
         parser.error('--eval-simulations, --eval-interval-envsteps and --keep-checkpoints apply to UniZero')
-    positive_options = (args.num_simulations, args.eval_simulations, args.n_episode, args.eval_interval_envsteps)
-    if any(value is not None and value < 1 for value in positive_options):
-        parser.error('simulations, n-episode and evaluation interval must be positive')
+    positive_options = (
+        'num_simulations', 'eval_simulations', 'n_episode', 'eval_interval_envsteps', 'eval_freq',
+        'collector_env_num', 'evaluator_env_num', 'eval_episodes', 'max_episode_steps', 'max_env_step',
+        'max_train_iter', 'update_per_collect', 'batch_size', 'game_segment_length', 'num_channels',
+    )
+    for name in positive_options:
+        value = getattr(args, name)
+        if value is not None and value < 1:
+            parser.error(f'--{name.replace("_", "-")} must be positive')
+    if args.seed < 0 or (args.eval_seed is not None and args.eval_seed < 0):
+        parser.error('seeds must be non-negative')
+    if args.num_res_blocks is not None and args.num_res_blocks < 0:
+        parser.error('--num-res-blocks must be non-negative')
+    if args.learning_rate is not None and (not math.isfinite(args.learning_rate) or args.learning_rate <= 0):
+        parser.error('--learning-rate must be positive and finite')
     if args.keep_checkpoints is not None and args.keep_checkpoints < 0:
         parser.error('--keep-checkpoints must be non-negative')
     if args.replay_ratio is not None and (
@@ -82,6 +102,18 @@ def main(game: str, default_difficulty: Optional[str] = None, *, parents=()) -> 
     ):
         parser.error('--replay-ratio must be positive and finite and applies to MuZero and UniZero')
     config, create_config = load_game_config(game, args.algo)
+    checkpoint = args.checkpoint or args.init_weights
+    if args.init_weights is not None:
+        if args.algo == 'alphazero':
+            parser.error('--init-weights applies to MuZero and UniZero')
+        config.policy.load_weights_only = True
+    if checkpoint is not None:
+        checkpoint = checkpoint.expanduser().resolve()
+        if not checkpoint.is_file():
+            parser.error(f'checkpoint not found: {checkpoint}')
+        metadata = read_model_metadata(checkpoint, game, args.algo)
+        if metadata is not None:
+            config.policy.model.update(metadata)
 
     _set_if_not_none(config.env, 'bot_difficulty', args.bot_difficulty)
     difficulty = config.env.get('bot_difficulty', config.env.get('bot_action_type', 'random'))
@@ -90,6 +122,7 @@ def main(game: str, default_difficulty: Optional[str] = None, *, parents=()) -> 
     if output.exists():
         output = output.with_name(f'{output.name}_{stamp}')
     config.exp_name = os.path.relpath(output)
+    config.renew_dir = False
     _set_if_not_none(config.env, 'stop_value', args.stop_value)
     _set_if_not_none(config.env, 'max_episode_steps', args.max_episode_steps)
     _set_if_not_none(config.policy, 'update_per_collect', args.update_per_collect)
@@ -146,8 +179,9 @@ def main(game: str, default_difficulty: Optional[str] = None, *, parents=()) -> 
         config.policy.update_per_collect = 1
         config.policy.batch_size = 4
         config.policy.eval_freq = 10000
-        config.policy.model.num_res_blocks = 1
-        config.policy.model.num_channels = 16
+        if checkpoint is None:
+            config.policy.model.num_res_blocks = 1
+            config.policy.model.num_channels = 16
         config.policy.cuda = False
         if args.algo == 'alphazero':
             config.policy.mcts.num_simulations = 2
@@ -169,8 +203,10 @@ def main(game: str, default_difficulty: Optional[str] = None, *, parents=()) -> 
 
     train_args = dict(seed=args.seed, max_env_step=max_env_step)
     _set_if_not_none(train_args, 'max_train_iter', args.max_train_iter)
-    if args.checkpoint is not None:
-        train_args['model_path'] = str(args.checkpoint)
+    if checkpoint is not None:
+        train_args['model_path'] = str(checkpoint)
+    output.mkdir(parents=True)
+    write_model_metadata(output, game, args.algo, config.policy.model)
     label = 'XIANGQI' if game == 'chinese_chess' else game.upper()
     print(
         f'{label}_TRAIN_START algo={args.algo} opponent={difficulty} seed={args.seed} max_env_step={max_env_step} '
@@ -178,6 +214,4 @@ def main(game: str, default_difficulty: Optional[str] = None, *, parents=()) -> 
         flush=True,
     )
     _trainer(args.algo)([config, create_config], **train_args)
-    metadata = {'game': game, 'algorithm': args.algo, 'model': config.policy.model}
-    (output / model_metadata_name(game)).write_text(json.dumps(metadata, indent=2) + '\n', encoding='utf-8')
     print(f'{label}_TRAIN_FINISHED algo={args.algo} exp_name={config.exp_name}', flush=True)
