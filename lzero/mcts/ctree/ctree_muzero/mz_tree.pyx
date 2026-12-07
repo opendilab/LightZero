@@ -17,8 +17,14 @@ cdef class MinMaxStatsList:
 cdef class ResultsWrapper:
     cdef CSearchResults cresults
 
-    def __cinit__(self, int num):
+    def __cinit__(self, int num, int root_offset=0):
         self.cresults = CSearchResults(num)
+        self.cresults.root_offset = root_offset
+
+    def sibling_actions(self, int width):
+        if width < 1:
+            raise ValueError("Sibling batch width must be positive")
+        return self.cresults.sibling_actions(width)
 
     def get_search_len(self):
         return self.cresults.search_lens
@@ -57,6 +63,35 @@ cdef class Roots:
     def num(self):
         return self.root_num
 
+cdef class LeafBatch:
+    """Select a round of distinct leaves, then commit their completed predictions."""
+    cdef CLeafBatch batch
+    cdef Roots roots
+    cdef MinMaxStatsList stats
+    cdef float discount
+    cdef bint committed
+
+    def __init__(self, Roots roots, MinMaxStatsList stats, vector[int] limits,
+                 int pb_c_base, float pb_c_init, float discount, bint deterministic):
+        if self.roots is not None:
+            raise RuntimeError("A leaf batch can only be initialized once")
+        if (limits.size() != roots.roots[0].roots.size() or roots.root_num != stats.cmin_max_stats_lst.num
+                or any(limit < 0 for limit in limits)):
+            raise ValueError("Leaf batch limits must match the prepared roots")
+        self.roots = roots
+        self.stats = stats
+        self.discount = discount
+        self.batch.select(roots.roots, stats.cmin_max_stats_lst, limits, pb_c_base, pb_c_init, discount, deterministic)
+
+    def requests(self):
+        return self.batch.parent_indices, self.batch.root_indices, self.batch.actions, self.batch.depths
+
+    def commit(self, vector[int] indices, vector[float] rewards, vector[float] values, vector[vector[float]] policies):
+        if self.committed:
+            raise RuntimeError("Leaf batch was already committed")
+        self.batch.commit(self.roots.roots, self.stats.cmin_max_stats_lst, self.discount, indices, rewards, values, policies)
+        self.committed = True
+
 cdef class Node:
     cdef CNode cnode
 
@@ -93,9 +128,12 @@ def batch_backpropagate_with_reuse(int current_latent_state_index, float discoun
                           min_max_stats_lst.cmin_max_stats_lst, results.cresults, to_play_batch, no_inference_lst, reuse_lst, creuse_value_lst)
 
 def batch_traverse(Roots roots, int pb_c_base, float pb_c_init, float discount_factor, MinMaxStatsList min_max_stats_lst,
-                   ResultsWrapper results, list virtual_to_play_batch):
+                   ResultsWrapper results, list virtual_to_play_batch, bint deterministic=False):
+    if (results.cresults.root_offset < 0 or
+            results.cresults.root_offset + results.cresults.num > min(roots.root_num, min_max_stats_lst.cmin_max_stats_lst.num)):
+        raise ValueError("Search result slice exceeds the prepared roots")
     cbatch_traverse(roots.roots, pb_c_base, pb_c_init, discount_factor, min_max_stats_lst.cmin_max_stats_lst, results.cresults,
-                    virtual_to_play_batch)
+                    virtual_to_play_batch, deterministic)
 
     return results.cresults.latent_state_index_in_search_path, results.cresults.latent_state_index_in_batch, results.cresults.last_actions, results.cresults.virtual_to_play_batchs
 

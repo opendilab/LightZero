@@ -1,5 +1,6 @@
 # distutils:language=c++
 # cython:language_level=3
+from libcpp cimport bool
 from libcpp.vector cimport vector
 
 
@@ -60,17 +61,28 @@ cdef extern from "lib/cnode.h" namespace "tree":
         vector[float] get_values()
 
     cdef cppclass CSearchResults:
+        int root_offset
         CSearchResults() except +
         CSearchResults(int num) except +
+        vector[vector[int]] sibling_actions(int width) except +
         int num
         vector[int] latent_state_index_in_search_path, latent_state_index_in_batch, last_actions, search_lens
         vector[int] virtual_to_play_batchs
         vector[CNode*] nodes
+
+    cdef cppclass CLeafBatch:
+        CLeafBatch() except +
+        vector[int] parent_indices, root_indices, actions, depths
+        void select(CRoots *roots, CMinMaxStatsList *stats, const vector[int] &limits,
+                    int pb_c_base, float pb_c_init, float discount_factor, bool deterministic) except +
+        void commit(CRoots *roots, CMinMaxStatsList *stats, float discount_factor,
+                    const vector[int] &indices, const vector[float] &rewards,
+                    const vector[float] &values, const vector[vector[float]] &policies) except +
 
     cdef void cbackpropagate(vector[CNode*] &search_path, CMinMaxStats &min_max_stats, int to_play, float value, float discount_factor)
     void cbatch_backpropagate(int current_latent_state_index, float discount_factor, vector[float] value_prefixs, vector[float] values, vector[vector[float]] policies,
                                CMinMaxStatsList *min_max_stats_lst, CSearchResults &results, vector[int] &to_play_batch)
     void cbatch_backpropagate_with_reuse(int current_latent_state_index, float discount_factor, vector[float] value_prefixs, vector[float] values, vector[vector[float]] policies,
                                CMinMaxStatsList *min_max_stats_lst, CSearchResults &results, vector[int] &to_play_batch, vector[int] &no_inference_lst, vector[int] &reuse_lst, vector[float] &reuse_value_lst)
-    void cbatch_traverse(CRoots *roots, int pb_c_base, float pb_c_init, float discount_factor, CMinMaxStatsList *min_max_stats_lst, CSearchResults &results, vector[int] &virtual_to_play_batch)
+    void cbatch_traverse(CRoots *roots, int pb_c_base, float pb_c_init, float discount_factor, CMinMaxStatsList *min_max_stats_lst, CSearchResults &results, vector[int] &virtual_to_play_batch, bool deterministic)
     void cbatch_traverse_with_reuse(CRoots *roots, int pb_c_base, float pb_c_init, float discount_factor, CMinMaxStatsList *min_max_stats_lst, CSearchResults &results, vector[int] &virtual_to_play_batch, vector[int] &true_action, vector[float] &reuse_value)

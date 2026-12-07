@@ -1,5 +1,5 @@
 import copy
-from typing import List, Tuple
+from typing import List, Tuple, Optional
 
 import numpy as np
 from easydict import EasyDict
@@ -31,13 +31,15 @@ class GameSegment:
         - store_search_stats
     """
 
-    def __init__(self, action_space: int, game_segment_length: int = 200, config: EasyDict = None) -> None:
+    def __init__(self, action_space: int, game_segment_length: int = 200, config: EasyDict = None, task_id: Optional[int] = None) -> None:
         """
         Overview:
             Init the ``GameSegment`` according to the provided arguments.
         Arguments:
-             action_space (:obj:`int`): action space
+            - action_space (:obj:`int`): action space
             - game_segment_length (:obj:`int`): the transition number of one ``GameSegment`` block
+            - task_id (:obj:`Optional[int]`): The identifier for the task, used to select the correct obs and act space in multi-task settings. Defaults to None.
+
         """
         self.action_space = action_space
         self.game_segment_length = game_segment_length
@@ -45,19 +47,32 @@ class GameSegment:
         self.td_steps = config.td_steps
         self.frame_stack_num = config.model.frame_stack_num
         self.discount_factor = config.discount_factor
-        self.action_space_size = config.model.action_space_size
+        if not hasattr(config.model, "action_space_size_list"):
+            # for single-task setting or fixed action space in multi-task setting
+            self.action_space_size = config.model.action_space_size
         self.gray_scale = config.gray_scale
         self.transform2string = config.transform2string
         self.sampled_algo = config.sampled_algo
         self.gumbel_algo = config.gumbel_algo
         self.use_ture_chance_label_in_chance_encoder = config.use_ture_chance_label_in_chance_encoder
 
-        if isinstance(config.model.observation_shape, int) or len(config.model.observation_shape) == 1:
-            # for vector obs input, e.g. classical control and box2d environments
-            self.zero_obs_shape = config.model.observation_shape
-        elif len(config.model.observation_shape) == 3:
-            # image obs input, e.g. atari environments
-            self.zero_obs_shape = (config.model.image_channel, config.model.observation_shape[-2], config.model.observation_shape[-1])
+        if task_id is None:
+            if isinstance(config.model.observation_shape, int) or len(config.model.observation_shape) == 1:
+                # for vector obs input, e.g. classical control and box2d environments
+                self.zero_obs_shape = config.model.observation_shape
+            elif len(config.model.observation_shape) == 3:
+                # image obs input, e.g. atari environments
+                self.zero_obs_shape = (config.model.image_channel, config.model.observation_shape[-2], config.model.observation_shape[-1])
+        else:
+            if hasattr(config.model, "observation_shape_list"):
+                if isinstance(config.model.observation_shape_list[task_id], int) or len(config.model.observation_shape_list[task_id]) == 1:
+                    # for vector obs input, e.g. classical control and box2d environments
+                    self.zero_obs_shape = config.model.observation_shape_list[task_id]
+                elif len(config.model.observation_shape_list[task_id]) == 3:
+                    # image obs input, e.g. atari environments
+                    self.zero_obs_shape = (config.model.image_channel, config.model.observation_shape_list[task_id][-2], config.model.observation_shape_list[task_id][-1])
+            else:
+                self.zero_obs_shape = (config.model.image_channel, config.model.observation_shape[-2], config.model.observation_shape[-1])
 
         self.obs_segment = []
         self.action_segment = []
@@ -82,6 +97,92 @@ class GameSegment:
             self.chance_segment = []
 
         self.reanalyze_time = 0
+
+        # PPO behavior data. These fields are populated only when UniZero uses
+        # policy-gradient improvement; the default MCTS path remains unchanged.
+        self.behavior_log_prob_segment = []
+        self.behavior_action_mask_segment = []
+        self.behavior_policy_feature_segment = []
+        self.advantage_segment = []
+        self.return_segment = []
+        self.valid_transition_count = 0
+        self.collection_train_iter = None
+        self.episode_id = None
+        # A segment is a storage boundary, not an information-state boundary.  Contextual UniZero
+        # targets retain only this bounded suffix, avoiding object links between replay segments.
+        self.context_prefix_obs_frames = []
+        self.context_prefix_actions = []
+
+    def set_context_prefix(self, previous_segment: 'GameSegment', max_history_transitions: int) -> None:
+        """Copy the bounded trajectory suffix needed by roots at the next segment boundary."""
+        max_history_transitions = max(0, int(max_history_transitions))
+        valid_count = int(getattr(previous_segment, 'valid_transition_count', 0))
+        if valid_count <= 0:
+            valid_count = min(len(previous_segment.action_segment), previous_segment.game_segment_length)
+        previous_prefix = list(getattr(previous_segment, 'context_prefix_actions', []))
+        prefix_len = min(max_history_transitions, valid_count + len(previous_prefix))
+        if prefix_len == 0:
+            self.context_prefix_obs_frames = []
+            self.context_prefix_actions = []
+            return
+
+        local_len = min(valid_count, prefix_len)
+        inherited = prefix_len - local_len
+        start = valid_count - local_len
+        obs_end = valid_count + previous_segment.frame_stack_num - 1
+        frames = list(previous_segment.obs_segment[start:obs_end])
+        actions = list(previous_segment.action_segment[start:valid_count])
+        if inherited:
+            offset = len(previous_prefix) - inherited
+            frames = list(previous_segment.context_prefix_obs_frames[offset:offset + inherited]) + frames
+            actions = previous_prefix[offset:] + actions
+        self.context_prefix_obs_frames = copy.deepcopy(frames)
+        self.context_prefix_actions = copy.deepcopy(actions)
+        expected_frames = prefix_len + self.frame_stack_num - 1
+        if len(self.context_prefix_obs_frames) != expected_frames:
+            raise RuntimeError(
+                'Segment context prefix is observation/action misaligned: '
+                f'frames={len(self.context_prefix_obs_frames)}, expected={expected_frames}, '
+                f'actions={len(self.context_prefix_actions)}'
+            )
+
+    def get_context_history(self, state_index: int, max_history_transitions: int) -> Tuple[List, List]:
+        """Return preceding state/action pairs, including a prior segment when available."""
+        state_index = int(state_index)
+        max_history_transitions = max(0, int(max_history_transitions))
+        if state_index < 0:
+            raise ValueError(f'state_index must be non-negative, got {state_index}')
+
+        local_len = min(state_index, max_history_transitions)
+        prefix_available = len(self.context_prefix_actions)
+        prefix_len = min(max_history_transitions - local_len, prefix_available)
+        observations, actions = [], []
+
+        if prefix_len:
+            prefix_start = prefix_available - prefix_len
+            for offset in range(prefix_start, prefix_available):
+                stacked_obs = self.context_prefix_obs_frames[offset:offset + self.frame_stack_num]
+                if len(stacked_obs) != self.frame_stack_num:
+                    raise RuntimeError('Stored segment prefix cannot reconstruct a complete observation stack')
+                if self.transform2string:
+                    stacked_obs = [jpeg_data_decompressor(obs, self.gray_scale) for obs in stacked_obs]
+                observations.append(stacked_obs)
+            actions.extend(self.context_prefix_actions[prefix_start:])
+
+        if local_len:
+            local_start = state_index - local_len
+            history_game_obs = self.get_unroll_obs(local_start, local_len)
+            observations.extend([
+                history_game_obs[offset:offset + self.frame_stack_num] for offset in range(local_len)
+            ])
+            actions.extend(list(self.action_segment[local_start:state_index]))
+
+        if len(observations) != len(actions) or len(actions) > max_history_transitions:
+            raise RuntimeError(
+                'Segment history must contain one action per preceding observation: '
+                f'observations={len(observations)}, actions={len(actions)}, max={max_history_transitions}'
+            )
+        return observations, actions
 
     def get_unroll_obs(self, timestep: int, num_unroll_steps: int = 0, padding: bool = False) -> np.ndarray:
         """
@@ -138,6 +239,7 @@ class GameSegment:
             to_play: int = -1,
             timestep: int = 0,
             chance: int = 0,
+            **kwargs,
     ) -> None:
         """
         Overview:
@@ -302,6 +404,12 @@ class GameSegment:
         self.to_play_segment = np.array(self.to_play_segment)
         self.timestep_segment = np.array(self.timestep_segment)
 
+        self.behavior_log_prob_segment = np.asarray(self.behavior_log_prob_segment, dtype=np.float32)
+        self.behavior_action_mask_segment = np.asarray(self.behavior_action_mask_segment, dtype=np.bool_)
+        self.behavior_policy_feature_segment = np.asarray(self.behavior_policy_feature_segment, dtype=np.float32)
+        self.advantage_segment = np.asarray(self.advantage_segment, dtype=np.float32)
+        self.return_segment = np.asarray(self.return_segment, dtype=np.float32)
+
         if self.use_ture_chance_label_in_chance_encoder:
             self.chance_segment = np.array(self.chance_segment)
 
@@ -323,6 +431,13 @@ class GameSegment:
         self.action_mask_segment = []
         self.to_play_segment = []
         self.timestep_segment = []
+
+        self.behavior_log_prob_segment = []
+        self.behavior_action_mask_segment = []
+        self.behavior_policy_feature_segment = []
+        self.advantage_segment = []
+        self.return_segment = []
+        self.valid_transition_count = 0
 
         if self.use_ture_chance_label_in_chance_encoder:
             self.chance_segment = []
@@ -346,4 +461,3 @@ class GameSegment:
 
     def __len__(self):
         return len(self.action_segment)
-

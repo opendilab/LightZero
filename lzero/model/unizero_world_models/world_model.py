@@ -1,25 +1,55 @@
 import logging
-from typing import Dict, Union, Optional, List, Tuple, Any
+import os
+from collections import OrderedDict, defaultdict
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
-from torch.distributions import Categorical, Independent, Normal, TransformedDistribution, TanhTransform
-
 from lzero.model.common import SimNorm
-from lzero.model.utils import cal_dormant_ratio
+from lzero.model.utils import (calculate_dormant_ratio,
+                               compute_average_weight_magnitude,
+                               compute_effective_rank)
+from torch.distributions import (Categorical, Independent, Normal,
+                                 TanhTransform, TransformedDistribution)
+
+from .cache_window import CacheWindowMixin
 from .kv_caching import KeysValues
+from .open_loop import OpenLoopWorldModelMixin
+from .reanalysis_context import ReanalysisContextMixin
 from .slicer import Head, PolicyHeadCont
 from .tokenizer import Tokenizer
 from .transformer import Transformer, TransformerConfig
 from .utils import LossWithIntermediateLosses, init_weights, WorldModelOutput, hash_state
+from .hf_transformer import HuggingfaceQwenTransformer
+from collections import OrderedDict 
+logging.getLogger().setLevel(logging.DEBUG)
+
+from collections import OrderedDict, defaultdict
+import matplotlib.pyplot as plt
+from matplotlib.offsetbox import OffsetImage, AnnotationBbox
+from sklearn.manifold import TSNE
+import torch
+import numpy as np
+import matplotlib.pyplot as plt
+from sklearn.manifold import TSNE
+from matplotlib.offsetbox import OffsetImage, AnnotationBbox
+import os
+import datetime
+import torch
+import torch.nn as nn
 
 logging.getLogger().setLevel(logging.DEBUG)
 
 
-class WorldModel(nn.Module):
+class WorldModel(
+        CacheWindowMixin,
+        OpenLoopWorldModelMixin,
+        ReanalysisContextMixin,
+        nn.Module,
+):
     """
     Overview:
         The WorldModel class is responsible for the scalable latent world model of UniZero (https://arxiv.org/abs/2406.10667),
@@ -29,6 +59,17 @@ class WorldModel(nn.Module):
             - a transformer, which processes the input sequences,
             - and heads, which generate the logits for observations, rewards, policy, and value.
     """
+
+    @staticmethod
+    def _initial_cache_pool_size(config: TransformerConfig) -> int:
+        """Size a per-env root-cache ring for one complete MCTS search."""
+        max_cache_size = int(getattr(config, 'max_cache_size', 5000))
+        if max_cache_size <= 0:
+            raise ValueError(f'max_cache_size must be positive, got {max_cache_size}')
+        return min(
+            max_cache_size,
+            max(256, 2 * int(getattr(config, 'num_simulations', 50))),
+        )
 
     def __init__(self, config: TransformerConfig, tokenizer) -> None:
         """
@@ -41,8 +82,17 @@ class WorldModel(nn.Module):
         super().__init__()
         self.tokenizer = tokenizer
         self.config = config
-        self.transformer = Transformer(self.config)
+        self.task_embed_option = self.config.task_embed_option  # Strategy for task embeddings
 
+        if getattr(self.config, 'use_qwen_backbone', False):
+            self.transformer = HuggingfaceQwenTransformer.from_pretrained(
+                self.config,
+                self.config.pretrained_path,
+            )
+        else:
+            self.transformer = Transformer(self.config)
+        self.task_num = 1
+        self.env_num = self.config.env_num
         if self.config.device == 'cpu':
             self.device = torch.device('cpu')
         else:
@@ -51,20 +101,27 @@ class WorldModel(nn.Module):
         logging.info(f"self.device: {self.device}")
         self.to(self.device)
 
+        self.task_embed_dim = config.task_embed_dim if hasattr(config, "task_embed_dim") else 96
+
         # Initialize configuration parameters
         self._initialize_config_parameters()
 
         # Initialize patterns for block masks
         self._initialize_patterns()
 
-        self.hidden_size = config.embed_dim // config.num_heads
+        self.hidden_size = getattr(config, 'hidden_size', config.embed_dim // config.num_heads)
+        config['hidden_size'] = self.hidden_size
 
         # Position embedding
         if not self.config.rotary_emb:
             self.pos_emb = nn.Embedding(config.max_tokens, config.embed_dim, device=self.device)
-            self.precompute_pos_emb_diff_kv()
-            print(f"self.pos_emb.weight.device: {self.pos_emb.weight.device}")
+            logging.info(f"self.pos_emb.weight.device: {self.pos_emb.weight.device}")
 
+        self.register_token_num = config.register_token_num if hasattr(config, "register_token_num") else 4
+        if self.task_embed_option == "concat_task_embed":
+            self.obs_per_embdding_dim = self.config.embed_dim - self.task_embed_dim
+        else:
+            self.obs_per_embdding_dim = self.config.embed_dim
         self.continuous_action_space = self.config.continuous_action_space
 
         # Initialize action embedding table
@@ -82,7 +139,7 @@ class WorldModel(nn.Module):
 
         # Head modules
         self.head_rewards = self._create_head(self.act_tokens_pattern, self.support_size)
-        self.head_observations = self._create_head(self.all_but_last_latent_state_pattern, self.obs_per_embdding_dim, \
+        self.head_observations = self._create_head_for_latent(self.all_but_last_latent_state_pattern, self.obs_per_embdding_dim, \
                                                     self._get_final_norm(self.final_norm_option_in_obs_head)  # NOTE: using the specified normalization method for observations head
                                                    )
         if self.continuous_action_space:
@@ -92,6 +149,16 @@ class WorldModel(nn.Module):
         else:
             self.head_policy = self._create_head(self.value_policy_tokens_pattern, self.action_space_size)
         self.head_value = self._create_head(self.value_policy_tokens_pattern, self.support_size)
+
+        # Apply weight initialization, the order is important
+        # self.apply(lambda module: init_weights(module, norm_type=self.config.norm_type))
+
+        self.head_dict = {}
+        for name, module in self.named_children():
+            if name.startswith("head_"):
+                self.head_dict[name] = module
+        if self.head_dict:
+            self.head_dict = nn.ModuleDict(self.head_dict)
 
         # Build the set of modules to skip during re-initialization.
         # This is compatible with cases where self.tokenizer.encoder does not have 'pretrained_model',
@@ -114,9 +181,16 @@ class WorldModel(nn.Module):
         self.apply(custom_init)
 
         self._initialize_last_layer()
-
-        # Cache structures
-        self._initialize_cache_structures()
+        # Position-difference diagnostics depend on both the final position
+        # table and the final attention projections. Computing them before
+        # ``self.apply(custom_init)`` leaves stale tensors during the first
+        # collection epoch of a fresh run.
+        if (
+            not self.config.rotary_emb
+            and not self.exact_kv_window_reset
+            and not self.rebuild_kv_window_from_tokens
+        ):
+            self.precompute_pos_emb_diff_kv()
 
         # Projection input dimension
         self._initialize_projection_input_dim()
@@ -126,22 +200,33 @@ class WorldModel(nn.Module):
 
         # Initialize keys and values for transformer
         self._initialize_transformer_keys_values()
+        self.current_infer_env_ids: Optional[List[int]] = None
 
         self.latent_recon_loss = torch.tensor(0., device=self.device)
         self.perceptual_loss = torch.tensor(0., device=self.device)
+
+        # Per-env ring-buffer capacity for the init-inference kv caches. It must be at least
+        # num_simulations: one MCTS search writes up to num_simulations distinct entries per env, and a
+        # smaller ring wraps around mid-search, overwriting entries before they can be re-queried (the
+        # old value, game_segment_length=20, was far below num_simulations=50, so the pool was
+        # effectively non-functional). max_cache_size acts as a memory guard.
+        self.shared_pool_size_init = self._initial_cache_pool_size(self.config)
 
         # TODO: check the size of the shared pool
         # for self.kv_cache_recurrent_infer
         # If needed, recurrent_infer should store the results of the one MCTS search.
         self.num_simulations = getattr(self.config, 'num_simulations', 50)
-        self.shared_pool_size = int(self.num_simulations*self.env_num)
-        self.shared_pool_recur_infer = [None] * self.shared_pool_size
+
+
+        self.shared_pool_size_recur = int(self.num_simulations*self.env_num)
+        self.shared_pool_recur_infer = [None] * self.shared_pool_size_recur
         self.shared_pool_index = 0
 
+        # Cache structures
+        self._initialize_cache_structures()
+        
         # for self.kv_cache_init_infer
         # In contrast, init_infer only needs to retain the results of the most recent step.
-        # self.shared_pool_size_init = int(2*self.env_num)
-        self.shared_pool_size_init = int(2)  # NOTE: Will having too many cause incorrect retrieval of the kv cache?
         self.shared_pool_init_infer = [[None] * self.shared_pool_size_init for _ in range(self.env_num)]
         self.shared_pool_index_init_envs = [0 for _ in range(self.env_num)]
 
@@ -151,6 +236,269 @@ class WorldModel(nn.Module):
         self.shared_pool_index_wm = 0
 
         self.reanalyze_phase = False
+        # Absolute-position KV windows can only be shifted exactly by replaying
+        # their raw (pre-position-embedding) tokens.  These short-lived maps
+        # parallel the KV lookup keys and are populated only when the exact
+        # rolling-window mode is enabled, so the default path has no extra
+        # inference memory traffic.
+        self.past_token_context_recurrent_infer = {}
+        self.past_token_context_init_infer_envs = [{} for _ in range(self.env_num)]
+        self.keys_values_wm_token_context_list = []
+
+        # These projections and inference histories are not state_dict entries.
+        # A recursive parent/policy checkpoint load must invalidate them too.
+        self.register_load_state_dict_post_hook(self._refresh_inference_state_after_load)
+
+    @staticmethod
+    def _refresh_inference_state_after_load(module, incompatible_keys) -> None:
+        if (
+            not module.config.rotary_emb
+            and not module.exact_kv_window_reset
+            and not module.rebuild_kv_window_from_tokens
+        ):
+            module.precompute_pos_emb_diff_kv()
+        module.clear_caches()
+
+    def _initialize_cache_structures(self) -> None:
+        """Initialize cache structures for past keys and values."""
+        from collections import defaultdict
+
+        # ==================== Parallel KV Cache Systems ====================
+        # Check if we should use the new KV cache manager
+        self.use_new_cache_manager = getattr(self.config, 'use_new_cache_manager', False)
+
+        if self.use_new_cache_manager:
+            # Use new unified KV cache manager
+            from .kv_cache_manager import KVCacheManager
+            self.kv_cache_manager = KVCacheManager(
+                config=self.config,
+                env_num=self.env_num,
+                enable_stats=True,
+                clear_recur_log_freq=1000,  # MCTS recurrent clearing log, print every 1000 times
+                clear_all_log_freq=100      # Episode reset clearing log, print every 100 times
+            )
+            # Keep backward compatibility references
+            self.keys_values_wm_list = self.kv_cache_manager.keys_values_wm_list
+            self.keys_values_wm_size_list = self.kv_cache_manager.keys_values_wm_size_list
+
+            # ==================== BUG FIX: Complete Refactoring ====================
+            # DO NOT initialize old system attributes when using new cache manager.
+            # Any code that depends on these old attributes must be refactored to use
+            # kv_cache_manager instead.
+            #
+            # Old attributes that are NO LONGER available in new system:
+            # - self.past_kv_cache_recurrent_infer
+            # - self.pool_idx_to_key_map_recur_infer
+            # - self.past_kv_cache_init_infer_envs
+            # - self.pool_idx_to_key_map_init_envs
+            #
+            # Migration guide:
+            # - For accessing init cache: use kv_cache_manager.get_init_cache(env_id, key)
+            # - For accessing recur cache: use kv_cache_manager.get_recur_cache(key)
+            # - For hierarchical lookup: use kv_cache_manager.hierarchical_get(env_id, key)
+            # ======================================================================
+
+            logging.info("✓ Using NEW KVCacheManager for cache management")
+        else:
+            # Use old cache system (original implementation)
+            self.past_kv_cache_recurrent_infer = {}
+            self.pool_idx_to_key_map_recur_infer = [None] * self.shared_pool_size_recur
+            self.past_kv_cache_init_infer_envs = [{} for _ in range(self.env_num)]
+            # Auxiliary data structure for reverse lookup: pool_index -> key
+            self.pool_idx_to_key_map_init_envs = [[None] * self.shared_pool_size_init for _ in range(self.env_num)]
+
+            self.keys_values_wm_list = []
+            self.keys_values_wm_size_list = []
+            logging.info("Using OLD cache system (original implementation)")
+        # =============================================================================
+
+    def _inspect_and_log_head_params(self, head_name: str, head_module: nn.Module, status: str):
+        """
+        Inspect and log parameter statistics for the specified Head module.
+
+        Args:
+            head_name (str): The name of the Head to inspect (e.g., "Value Head").
+            head_module (nn.Module): The actual nn.Sequential module of the Head.
+            status (str): A string describing the current status (e.g., "Before Re-init").
+        """
+        logging.info(f"--- Inspecting {head_name} parameters ({status}) ---")
+        with torch.no_grad():
+            for param_name, param in head_module.named_parameters():
+                if param.numel() > 0:
+                    stats = {
+                        "mean": param.mean().item(),
+                        "std": param.std().item(),
+                        "abs_mean": param.abs().mean().item(),
+                        "max": param.max().item(),
+                        "min": param.min().item(),
+                    }
+                    logging.info(
+                        f"  -> {param_name:<20} | "
+                        f"Mean: {stats['mean']:.4f}, Std: {stats['std']:.4f}, "
+                        f"AbsMean: {stats['abs_mean']:.4f}, "
+                        f"Max: {stats['max']:.4f}, Min: {stats['min']:.4f}"
+                    )
+        logging.info("-" * (23 + len(head_name) + len(status)))
+
+    def reinit_prediction_heads(self, heads_to_reinit: List[str] = ['value', 'reward']) -> None:
+        """
+        Reinitialize the parameters of specified prediction heads (e.g., Value Head and Reward Head).
+        Parameter statistics are logged before and after reinitialization for analysis.
+
+        Args:
+            heads_to_reinit (List[str]): A list containing the names of the heads to reinitialize.
+                                        Defaults to ['value', 'reward'].
+        """
+        logging.info(f"Starting reinitialization of prediction heads: {heads_to_reinit}")
+
+        head_map = {
+            'value': self.head_value,
+            'reward': self.head_rewards,
+            'policy': self.head_policy,
+        }
+
+        def _init_weights_for_head(module):
+            # TODO
+            init_weights(module, norm_type=self.config.norm_type, liner_weight_zero=True)
+
+        for head_name in heads_to_reinit:
+            if head_name in head_map and hasattr(head_map[head_name], 'head_module'):
+                head_instance = head_map[head_name]
+                capitalized_name = head_name.capitalize() + " Head"
+
+                # 1. Inspect parameters before reinitialization
+                self._inspect_and_log_head_params(capitalized_name, head_instance.head_module, "Before Re-init")
+
+                # 2. Apply reinitialization
+                logging.info(f"Reinitializing {capitalized_name}...")
+                head_instance.head_module.apply(_init_weights_for_head)
+
+                # 3. Inspect parameters again after reinitialization
+                self._inspect_and_log_head_params(capitalized_name, head_instance.head_module, "After Re-init")
+
+                logging.info(f"{capitalized_name} parameters successfully reinitialized.")
+            else:
+                logging.warning(f"Prediction head named '{head_name}' or its 'head_module' not found. Skipping.")
+
+        logging.info("Reinitialization of all specified prediction heads completed.")
+
+    def _analyze_latent_representation(
+            self,
+            latent_states: torch.Tensor,
+            timesteps: torch.Tensor,
+            game_states: torch.Tensor,
+            predicted_values: torch.Tensor,
+            predicted_rewards: torch.Tensor,
+            step_counter: int
+        ):
+            """
+            Analyze and log statistics of latent states with t-SNE visualization.
+            [New feature]: Display corresponding game images on t-SNE plot with predicted Value and Reward annotations.
+            [Modified]: If the save path already exists, append a timestamp to the filename.
+
+            Args:
+                latent_states (torch.Tensor): Encoder output, shape (B*L, 1, E)
+                timesteps (torch.Tensor): Corresponding timesteps, shape (B, L)
+                game_states (torch.Tensor): Original game observations, shape (B, L, C, H, W)
+                predicted_values (torch.Tensor): Predicted scalar Values, shape (B*L,)
+                predicted_rewards (torch.Tensor): Predicted scalar Rewards, shape (B*L,)
+                step_counter (int): Global training step count
+            """
+            # Plotting/ML dependencies are imported lazily: this analysis path is only enabled
+            # for occasional debugging and should not add hard dependencies to normal training.
+            import datetime
+            import matplotlib.pyplot as plt
+            from matplotlib.offsetbox import AnnotationBbox, OffsetImage
+            from sklearn.manifold import TSNE
+
+            # Ensure latent_states and game_states have shape (N, ...)
+            if latent_states.dim() > 2:
+                latent_states = latent_states.reshape(-1, latent_states.shape[-1])
+            num_c, num_h, num_w = game_states.shape[-3:]
+            game_states = game_states.reshape(-1, num_c, num_h, num_w)
+
+            with torch.no_grad():
+                l2_norm = torch.norm(latent_states, p=2, dim=1).mean()
+                mean = latent_states.mean()
+                std = latent_states.std()
+                logging.info(f"[Step {step_counter}] Latent Stats | L2 Norm: {l2_norm:.4f}, Mean: {mean:.4f}, Std: {std:.4f}")
+
+            # t-SNE visualization with images and V/R values
+            if step_counter >= 0:
+                logging.info(f"[Step {step_counter}] Performing t-SNE analysis with images, values, and rewards...")
+
+                # Convert data to CPU
+                latents_np = latent_states.detach().cpu().numpy()
+                images_np = game_states.detach().cpu().numpy()
+                values_np = predicted_values.detach().cpu().numpy()
+                rewards_np = predicted_rewards.detach().cpu().numpy()
+
+                tsne = TSNE(n_components=2, perplexity=30, n_iter=300, random_state=42)
+                tsne_results = tsne.fit_transform(latents_np)
+
+                # Draw scatter plot with images and annotations
+
+                # Reduce number of images to keep clarity
+                num_points_to_plot = min(len(latents_np), 70)  # Reduce to 70 points
+                indices = np.random.choice(len(latents_np), num_points_to_plot, replace=False)
+
+                fig, ax = plt.subplots(figsize=(20, 18))  # Increase canvas size
+
+                # First draw all points as background scatter plot
+                ax.scatter(tsne_results[:, 0], tsne_results[:, 1], c=values_np, cmap='viridis', alpha=0.3, s=10)
+
+                for i in indices:
+                    x, y = tsne_results[i]
+                    img = images_np[i].transpose(1, 2, 0)
+                    img = np.clip(img, 0, 1)
+
+                    # Place image
+                    im = OffsetImage(img, zoom=0.7)  # Slightly enlarge image
+                    ab = AnnotationBbox(im, (x, y), frameon=True, pad=0.0, bboxprops=dict(edgecolor='none'))
+                    ax.add_artist(ab)
+
+                    # Add text annotation below image
+                    text_label = f"V:{values_np[i]:.1f} R:{rewards_np[i]:.1f}"
+                    ax.text(x, y - 1.0, text_label, ha='center', va='top', fontsize=8, color='red',
+                            bbox=dict(boxstyle='round,pad=0.2', fc='yellow', alpha=0.5))
+
+                ax.update_datalim(tsne_results)
+                ax.autoscale()
+
+                ax.set_title(f't-SNE of Latent States (Value as Color) at Step {step_counter}', fontsize=16)
+                ax.set_xlabel('t-SNE dimension 1', fontsize=12)
+                ax.set_ylabel('t-SNE dimension 2', fontsize=12)
+
+                # Add colorbar to explain background point colors
+                norm = plt.Normalize(values_np.min(), values_np.max())
+                sm = plt.cm.ScalarMappable(cmap='viridis', norm=norm)
+                sm.set_array([])
+                fig.colorbar(sm, ax=ax, label='Predicted Value')
+
+                # Save under a configurable analysis directory (defaults to ./analysis);
+                # if the file exists, append a timestamp to the filename.
+                analysis_save_dir = getattr(self.config, 'analysis_save_dir', './analysis')
+                os.makedirs(analysis_save_dir, exist_ok=True)
+                base_save_path = os.path.join(
+                    analysis_save_dir,
+                    f'tsne_with_vr_{getattr(self.config, "optim_type", "default")}_step_{step_counter}.png'
+                )
+
+                # Check if file exists and determine final save path
+                if os.path.exists(base_save_path):
+                    # If file already exists, generate timestamp and append to filename
+                    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                    path_root, path_ext = os.path.splitext(base_save_path)
+                    save_path = f"{path_root}_{timestamp}{path_ext}"
+                    logging.info(f"File '{base_save_path}' already exists. Saving to new path with timestamp.")
+                else:
+                    # If file doesn't exist, use original path
+                    save_path = base_save_path
+
+                # Save image
+                plt.savefig(save_path)
+                plt.close(fig)  # Explicitly close figure object
+                logging.info(f"t-SNE plot with V/R annotations saved to {save_path}")
 
     def _get_final_norm(self, norm_option: str) -> nn.Module:
         """
@@ -209,8 +557,9 @@ class WorldModel(nn.Module):
             - index (:obj:`int`): The index in the shared pool where the KeysValues object is stored.
         """
         src_kv_shape = src_kv._keys_values[0]._k_cache._cache.shape
-        
+
         if self.shared_pool_wm[self.shared_pool_index_wm] is None:
+            # import ipdb; ipdb.set_trace()
             self.shared_pool_wm[self.shared_pool_index_wm] = KeysValues(
                 src_kv_shape[0],  # Number of elements (n)
                 src_kv_shape[1],  # Number of attention heads (num_heads)
@@ -221,10 +570,13 @@ class WorldModel(nn.Module):
             )
         
         dst_kv = self.shared_pool_wm[self.shared_pool_index_wm]
-        
+
         for src_layer, dst_layer in zip(src_kv._keys_values, dst_kv._keys_values):
             # Copy the key and value caches using torch.copy_() for efficient data transfer
+            # try:
             dst_layer._k_cache._cache.copy_(src_layer._k_cache._cache)
+            # except Exception as e:
+            #     import ipdb; ipdb.set_trace()
             dst_layer._v_cache._cache.copy_(src_layer._v_cache._cache)
             dst_layer._k_cache._size = src_layer._k_cache._size
             dst_layer._v_cache._size = src_layer._v_cache._size
@@ -264,7 +616,7 @@ class WorldModel(nn.Module):
             dst_layer._v_cache._size = src_layer._v_cache._size
         
         index = self.shared_pool_index
-        self.shared_pool_index = (self.shared_pool_index + 1) % self.shared_pool_size
+        self.shared_pool_index = (self.shared_pool_index + 1) % self.shared_pool_size_recur
         
         return index
 
@@ -279,8 +631,72 @@ class WorldModel(nn.Module):
         self.num_heads = self.config.num_heads
         self.gamma = self.config.gamma
         self.context_length = self.config.context_length
+        # A cached key/value is a projection of a normalized, contextual hidden
+        # state, not a linear function of the positional embedding alone.  Once
+        # a sliding window is full it therefore cannot be rebased exactly by
+        # adding K/V(pos_new) - K/V(pos_old).  The exact-reset mode rebuilds the
+        # cache from the latest latent observation at position zero instead.
+        self.exact_kv_window_reset = getattr(self.config, 'exact_kv_window_reset', False)
+        self.rebuild_kv_window_from_tokens = getattr(
+            self.config, 'rebuild_kv_window_from_tokens', False
+        )
+        # A Transformer search state includes its history. Equal observation
+        # latents therefore do not imply interchangeable recurrent K/V caches.
+        self.mcts_cache_by_node = bool(getattr(self.config, 'mcts_cache_by_node', False))
+        if self.mcts_cache_by_node and self.context_length < 4:
+            raise ValueError('mcts_cache_by_node requires context_length >= 4')
+        self.open_loop_diagnostic_freq = int(
+            getattr(self.config, 'open_loop_diagnostic_freq', 0)
+        )
+        self.open_loop_diagnostic_batch_size = int(
+            getattr(self.config, 'open_loop_diagnostic_batch_size', self.config.env_num)
+        )
+        self.open_loop_consistency_loss_weight = float(
+            getattr(self.config, 'open_loop_consistency_loss_weight', 0.)
+        )
+        self.open_loop_recurrent_loss_weight = float(
+            getattr(self.config, 'open_loop_recurrent_loss_weight', 0.)
+        )
+        self.open_loop_consistency_batch_size = int(
+            getattr(self.config, 'open_loop_consistency_batch_size', self.config.env_num)
+        )
+        self.open_loop_consistency_horizon = int(
+            getattr(self.config, 'open_loop_consistency_horizon', 4)
+        )
+        self.open_loop_prefix_transitions = int(
+            getattr(self.config, 'open_loop_prefix_transitions', 0)
+        )
+        if self.open_loop_diagnostic_freq < 0:
+            raise ValueError('open_loop_diagnostic_freq must be non-negative')
+        if self.open_loop_diagnostic_batch_size <= 0:
+            raise ValueError('open_loop_diagnostic_batch_size must be positive')
+        if self.open_loop_consistency_loss_weight < 0:
+            raise ValueError('open_loop_consistency_loss_weight must be non-negative')
+        if self.open_loop_recurrent_loss_weight < 0:
+            raise ValueError('open_loop_recurrent_loss_weight must be non-negative')
+        if self.open_loop_consistency_loss_weight > 0 and self.open_loop_recurrent_loss_weight > 0:
+            raise ValueError(
+                'open_loop_consistency_loss_weight and open_loop_recurrent_loss_weight are '
+                'mutually exclusive: the recurrent objective already includes latent consistency.'
+            )
+        if self.open_loop_consistency_batch_size <= 0:
+            raise ValueError('open_loop_consistency_batch_size must be positive')
+        if self.open_loop_consistency_horizon <= 0:
+            raise ValueError('open_loop_consistency_horizon must be positive')
+        if self.open_loop_prefix_transitions < 0:
+            raise ValueError('open_loop_prefix_transitions must be non-negative')
+        self._latest_open_loop_metrics = {}
+        if self.exact_kv_window_reset and self.rebuild_kv_window_from_tokens:
+            raise ValueError(
+                'exact_kv_window_reset and rebuild_kv_window_from_tokens are mutually exclusive.'
+            )
+        if self.rebuild_kv_window_from_tokens and self.config.rotary_emb:
+            raise ValueError(
+                'Raw-token KV rebuilding is only needed for learned absolute positions; '
+                'RoPE caches retain their original rotations when trimmed.'
+            )
         self.dormant_threshold = self.config.dormant_threshold
-        self.analysis_dormant_ratio = self.config.analysis_dormant_ratio
+        self.analysis_dormant_ratio_weight_rank = self.config.analysis_dormant_ratio_weight_rank
         self.num_observations_tokens = self.config.tokens_per_block - 1
         self.latent_recon_loss_weight = self.config.latent_recon_loss_weight
         self.perceptual_loss_weight = self.config.perceptual_loss_weight
@@ -289,8 +705,51 @@ class WorldModel(nn.Module):
         self.max_cache_size = self.config.max_cache_size
         self.env_num = self.config.env_num
         self.num_layers = self.config.num_layers
-        self.obs_per_embdding_dim = self.config.embed_dim
         self.sim_norm = SimNorm(simnorm_dim=self.group_size)
+
+        # ==================== [NEW] Policy Stability Fix Options ====================
+        # Load fix options from config (with defaults for backward compatibility)
+        self.use_policy_logits_clip = getattr(self.config, 'use_policy_logits_clip', False)
+        self.policy_logits_clip_method = getattr(self.config, 'policy_logits_clip_method', 'normalize_max')
+        self.policy_logits_clip_min = getattr(self.config, 'policy_logits_clip_min', -10.0)
+        self.policy_logits_clip_max = getattr(self.config, 'policy_logits_clip_max', 10.0)
+        self.policy_logits_soft_beta = getattr(self.config, 'policy_logits_soft_beta', 1.0)
+        self.policy_logits_adaptive_percentile = getattr(self.config, 'policy_logits_adaptive_percentile', 95)
+
+        # Running statistics for adaptive clipping
+        if self.policy_logits_clip_method == 'adaptive':
+            self.register_buffer('policy_logits_running_max', torch.tensor(10.0))
+            self.register_buffer('policy_logits_running_min', torch.tensor(-10.0))
+            self.policy_logits_momentum = 0.99
+
+        # [NEW] Fix5: Temperature scaling for policy loss
+        self.use_policy_loss_temperature = getattr(self.config, 'use_policy_loss_temperature', False)
+        self.policy_loss_temperature = getattr(self.config, 'policy_loss_temperature', 1.0)
+
+        # [NEW] Fix3: Check if target policy re-smooth is enabled (now deprecated in favor of Fix2)
+        use_target_policy_resmooth = getattr(self.config, 'use_target_policy_resmooth', False)
+        if use_target_policy_resmooth:
+            logging.warning(
+                "[DEPRECATED] use_target_policy_resmooth=True is deprecated! "
+                "Policy label smoothing should now be controlled by 'continuous_ls_eps' in policy config. "
+                "Fix3 (use_target_policy_resmooth) creates redundant smoothing with Fix2. "
+                "Please set use_target_policy_resmooth=False and use continuous_ls_eps instead."
+            )
+
+        # [NEW] Debug: Print configuration on initialization
+        if self.use_policy_logits_clip:
+            logging.info(
+                f"[Policy Logits Control] ENABLED\n"
+                f"  Method: {self.policy_logits_clip_method}\n"
+                f"  Range: [{self.policy_logits_clip_min}, {self.policy_logits_clip_max}]\n"
+                f"  Soft Beta: {self.policy_logits_soft_beta if 'soft' in self.policy_logits_clip_method else 'N/A'}"
+            )
+        else:
+            logging.warning(f"[Policy Logits Control] DISABLED! Logits may grow unbounded.")
+
+        if self.use_policy_loss_temperature and self.policy_loss_temperature != 1.0:
+            logging.info(f"[Policy Loss Temperature] ENABLED: temperature={self.policy_loss_temperature}")
+        # =============================================================================
 
     def _initialize_patterns(self) -> None:
         """Initialize patterns for block masks."""
@@ -301,17 +760,151 @@ class WorldModel(nn.Module):
         self.value_policy_tokens_pattern = torch.zeros(self.config.tokens_per_block)
         self.value_policy_tokens_pattern[-2] = 1
 
+    def _apply_policy_logits_control(self, logits_policy: torch.Tensor) -> torch.Tensor:
+        """
+        Apply policy logits control using various methods to prevent explosion.
+
+        This method implements multiple strategies to constrain policy logits:
+        1. 'hard': Hard clamp (torch.clamp) - Simple but gradients die at boundaries
+        2. 'soft_tanh': Soft clamp using tanh - Smooth, gradients never zero
+        3. 'soft_sigmoid': Soft clamp using sigmoid - Similar to tanh but different curve
+        4. 'normalize_max': Subtract max then clamp - Preserves relative order, safer
+        5. 'normalize_mean': Subtract mean then clamp - Centers distribution
+        6. 'adaptive': Adaptive clipping based on running statistics
+        7. 'none': No clipping
+
+        Arguments:
+            - logits_policy (:obj:`torch.Tensor`): Raw policy logits from head_policy
+                Shape: [batch_size, num_steps, action_dim] or [batch_size * num_steps, action_dim]
+
+        Returns:
+            - torch.Tensor: Controlled policy logits with the same shape
+
+        Examples:
+            >>> logits = torch.randn(32, 10, 6) * 20  # Large logits
+            >>> controlled = self._apply_policy_logits_control(logits)
+            >>> assert controlled.abs().max() <= self.policy_logits_clip_max
+        """
+        if not self.use_policy_logits_clip or self.policy_logits_clip_method == 'none':
+            return logits_policy
+
+        method = self.policy_logits_clip_method
+        clip_min = self.policy_logits_clip_min
+        clip_max = self.policy_logits_clip_max
+
+        # ==================== Method 1: Hard Clamp ====================
+        if method == 'hard':
+            # Simple hard clipping
+            # Pros: Simple, fast
+            # Cons: Gradients become zero outside [clip_min, clip_max]
+            return torch.clamp(logits_policy, min=clip_min, max=clip_max)
+
+        # ==================== Method 2: Soft Tanh Clamp ====================
+        elif method == 'soft_tanh':
+            # Soft clamp using tanh function: clip_max * tanh(x / clip_max)
+            # Pros: Gradients never zero, smooth transition
+            # Cons: Slightly more computation
+            # When x is small: tanh(x) ≈ x, so output ≈ x (unchanged)
+            # When x is large: tanh(x) → 1, so output → clip_max (smoothly saturates)
+            C = clip_max  # Use positive bound as scale
+            beta = self.policy_logits_soft_beta  # Smoothness parameter
+            return C * torch.tanh(logits_policy / (C * beta))
+
+        # ==================== Method 3: Soft Sigmoid Clamp ====================
+        elif method == 'soft_sigmoid':
+            # Soft clamp using sigmoid: maps (-∞, ∞) to (clip_min, clip_max)
+            # Formula: clip_min + (clip_max - clip_min) * sigmoid(x / beta)
+            # Pros: Smooth, bounded
+            # Cons: Compresses entire range, may lose relative ordering
+            beta = self.policy_logits_soft_beta
+            range_size = clip_max - clip_min
+            return clip_min + range_size * torch.sigmoid(logits_policy / beta)
+
+        # ==================== Method 4: Normalize Max + Hard Clamp ====================
+        elif method == 'normalize_max':
+            # Subtract max value first (exploits softmax translation invariance)
+            # softmax(x) = softmax(x - c) for any constant c
+            # By subtracting max, we ensure the largest logit is 0, others are negative
+            # Then apply hard clamp (mainly affects the negative tail)
+            # Pros: Preserves relative ordering, safer than pure hard clamp
+            # Cons: Still has gradient issues for very negative values
+            logits_normalized = logits_policy - logits_policy.max(dim=-1, keepdim=True)[0].detach()
+            return torch.clamp(logits_normalized, min=clip_min, max=clip_max)
+
+        # ==================== Method 5: Normalize Mean + Hard Clamp ====================
+        elif method == 'normalize_mean':
+            # Subtract mean (centers the distribution)
+            # Pros: Centers logits around 0, prevents drift
+            # Cons: May change relative probabilities more than normalize_max
+            logits_normalized = logits_policy - logits_policy.mean(dim=-1, keepdim=True).detach()
+            return torch.clamp(logits_normalized, min=clip_min, max=clip_max)
+
+        # ==================== Method 6: Adaptive Clipping ====================
+        elif method == 'adaptive':
+            # Dynamically adjust clipping thresholds based on running statistics
+            # Update running stats (only during training)
+            if self.training:
+                with torch.no_grad():
+                    # Compute percentile-based bounds
+                    flat_logits = logits_policy.view(-1)
+                    percentile = self.policy_logits_adaptive_percentile
+                    current_max = torch.quantile(flat_logits, percentile / 100.0)
+                    current_min = torch.quantile(flat_logits, (100 - percentile) / 100.0)
+
+                    # Update running statistics with momentum
+                    self.policy_logits_running_max = (
+                        self.policy_logits_momentum * self.policy_logits_running_max +
+                        (1 - self.policy_logits_momentum) * current_max
+                    )
+                    self.policy_logits_running_min = (
+                        self.policy_logits_momentum * self.policy_logits_running_min +
+                        (1 - self.policy_logits_momentum) * current_min
+                    )
+
+            # Use running stats for clipping
+            adaptive_max = torch.clamp(self.policy_logits_running_max, max=clip_max)
+            adaptive_min = torch.clamp(self.policy_logits_running_min, min=clip_min)
+            return torch.clamp(logits_policy, min=adaptive_min, max=adaptive_max)
+
+        else:
+            raise ValueError(
+                f"Unknown policy_logits_clip_method: {method}. "
+                f"Valid options: 'hard', 'soft_tanh', 'soft_sigmoid', 'normalize_max', "
+                f"'normalize_mean', 'adaptive', 'none'"
+            )
+
     def _create_head(self, block_mask: torch.Tensor, output_dim: int, norm_layer=None) -> Head:
         """Create head modules for the transformer."""
         modules = [
-            nn.Linear(self.config.embed_dim, self.config.embed_dim),
+            nn.LayerNorm(self.config.embed_dim),  # Core optimization! # TODO
+            nn.Linear(self.config.embed_dim, self.config.embed_dim*4),
+            nn.LayerNorm(self.config.embed_dim*4),  # 2. New! Stabilize internal activations
             nn.GELU(approximate='tanh'),
-            nn.Linear(self.config.embed_dim, output_dim)
+            nn.Linear(self.config.embed_dim*4, output_dim)
         ]
         if norm_layer:
             modules.append(norm_layer)
         return Head(
-            max_blocks=self.config.max_blocks,
+            # Target inference has H+1 observations and H actions. The final
+            # observation is a valid partial block and needs one extra slicer block.
+            max_blocks=self.config.max_blocks + 1,
+            block_mask=block_mask,
+            head_module=nn.Sequential(*modules)
+        )
+    
+    def _create_head_for_latent(self, block_mask: torch.Tensor, output_dim: int, norm_layer=None) -> Head:
+        """Create head modules for the transformer."""
+        modules = [
+            nn.LayerNorm(self.config.embed_dim),  # Core optimization! # TODO
+            nn.Linear(self.config.embed_dim, self.config.embed_dim*4),
+            nn.LayerNorm(self.config.embed_dim*4),  # 2. New! Stabilize internal activations
+            nn.GELU(approximate='tanh'),
+            nn.Linear(self.config.embed_dim*4, output_dim)
+        ]
+        if norm_layer:
+            modules.append(norm_layer)
+        return Head(
+            max_blocks=self.config.max_blocks + 1,
             block_mask=block_mask,
             head_module=nn.Sequential(*modules)
         )
@@ -330,19 +923,39 @@ class WorldModel(nn.Module):
             bound_type=self.bound_type
         )
         return PolicyHeadCont(
-            max_blocks=self.config.max_blocks,
+            max_blocks=self.config.max_blocks + 1,
             block_mask=block_mask,
             head_module=self.fc_policy_head
         )
 
     def _initialize_last_layer(self) -> None:
         """Initialize the last linear layer."""
-        last_linear_layer_init_zero = True  # TODO
+        last_linear_layer_init_zero = getattr(self.config, 'last_linear_layer_init_zero', True)
         if last_linear_layer_init_zero:
+            zero_init_head_names = getattr(self.config, 'zero_init_head_names', None)
             if self.continuous_action_space:
-                module_to_initialize = [self.head_value, self.head_rewards, self.head_observations]
+                default_heads_to_initialize = ['value', 'reward', 'observation']
             else:
-                module_to_initialize = [self.head_policy, self.head_value, self.head_rewards, self.head_observations]
+                default_heads_to_initialize = ['policy', 'value', 'reward', 'observation']
+            if zero_init_head_names is None:
+                zero_init_head_names = default_heads_to_initialize
+            elif isinstance(zero_init_head_names, str):
+                zero_init_head_names = [zero_init_head_names]
+
+            head_map = {
+                'policy': self.head_policy,
+                'value': self.head_value,
+                'reward': self.head_rewards,
+                'rewards': self.head_rewards,
+                'observation': self.head_observations,
+                'observations': self.head_observations,
+            }
+            module_to_initialize = []
+            for head_name in zero_init_head_names:
+                if head_name not in head_map:
+                    raise ValueError(f"Unknown zero-init head name: {head_name}")
+                module_to_initialize.append(head_map[head_name])
+
             for head in module_to_initialize:
                 for layer in reversed(head.head_module):
                     if isinstance(layer, nn.Linear):
@@ -351,21 +964,22 @@ class WorldModel(nn.Module):
                             nn.init.zeros_(layer.bias)
                         break
 
-    def _initialize_cache_structures(self) -> None:
-        """Initialize cache structures for past keys and values."""
-        from collections import defaultdict
-        self.past_kv_cache_recurrent_infer = defaultdict(dict)
-        self.past_kv_cache_init_infer_envs = [defaultdict(dict) for _ in range(self.env_num)]
 
-        self.keys_values_wm_list = []
-        self.keys_values_wm_size_list = []
 
     def _initialize_projection_input_dim(self) -> None:
         """Initialize the projection input dimension based on the number of observation tokens."""
         if self.num_observations_tokens == 16:
             self.projection_input_dim = 128
         elif self.num_observations_tokens == 1:
-            self.projection_input_dim = self.obs_per_embdding_dim
+            # self.projection_input_dim = self.config.embed_dim
+            if self.task_embed_option == "concat_task_embed":
+                self.projection_input_dim = self.config.embed_dim - self.task_embed_dim
+            elif self.task_embed_option == "register_task_embed":
+                self.projection_input_dim = self.config.embed_dim
+            elif self.task_embed_option == "add_task_embed":
+                self.projection_input_dim = self.config.embed_dim
+            else:
+                self.projection_input_dim = self.config.embed_dim
 
     def _initialize_statistics(self) -> None:
         """Initialize counters for hit count and query count statistics."""
@@ -375,6 +989,32 @@ class WorldModel(nn.Module):
         self.length_largethan_maxminus7_context_cnt = 0
         self.root_hit_cnt = 0
         self.root_total_query_cnt = 0
+        self.kv_padding_total_batches = 0
+        self.kv_padding_unequal_batches = 0
+        self.kv_padding_total_samples = 0
+        self.kv_padding_padded_samples = 0
+        self.kv_padding_token_count = 0
+        self.kv_padding_max_tokens = 0
+        self.exact_kv_reset_batches = 0
+        self.exact_kv_reset_samples = 0
+        self.reanalysis_root_seed_count = 0
+        self.reanalysis_root_seed_hit_count = 0
+        self._reanalysis_seeded_root_keys = set()
+
+    def _root_cache_key(self, state: np.ndarray) -> int:
+        """Hash a root latent with optional numerical-noise tolerance.
+
+        Re-encoding the same observation in batches of different widths can
+        introduce tiny float32 differences.  Exact-byte hashing then turns a
+        valid continuation into a cache miss and a one-token root.  A
+        configurable decimal quantization makes those harmless differences
+        equivalent while retaining the legacy exact behavior at ``0``.
+        """
+        decimals = int(getattr(getattr(self, 'config', None), 'root_cache_key_round_decimals', 0))
+        array = np.asarray(state, dtype=np.float32)
+        if decimals > 0:
+            array = np.round(array, decimals=decimals).astype(np.float32, copy=False)
+        return hash_state(array)
 
     def _initialize_transformer_keys_values(self) -> None:
         """Initialize keys and values for the transformer."""
@@ -421,6 +1061,7 @@ class WorldModel(nn.Module):
             self.pos_emb_diff_k.append(layer_pos_emb_diff_k)
             self.pos_emb_diff_v.append(layer_pos_emb_diff_v)
 
+    #@profile
     def _get_positional_embedding(self, layer, attn_type) -> torch.Tensor:
         """
          Helper function to get positional embedding for a given layer and attention type.
@@ -432,15 +1073,40 @@ class WorldModel(nn.Module):
          Returns:
          - torch.Tensor: The positional embedding tensor.
          """
-        attn_func = getattr(self.transformer.blocks[layer].attn, attn_type)
-        if torch.cuda.is_available():
-            return attn_func(self.pos_emb.weight).view(
-                1, self.config.max_tokens, self.num_heads, self.embed_dim // self.num_heads
-            ).transpose(1, 2).to(self.device).detach()
+        if getattr(self.config, 'use_qwen_backbone', False):
+            positional_embedding = self.transformer._get_positional_embedding(layer, attn_type, self.pos_emb)
+            positional_embedding = positional_embedding.view(
+                1, self.config.max_tokens, self.num_heads, self.hidden_size
+            )
         else:
-            return attn_func(self.pos_emb.weight).view(
+            attn_func = getattr(self.transformer.blocks[layer].attn, attn_type)
+            positional_embedding = attn_func(self.pos_emb.weight).view(
                 1, self.config.max_tokens, self.num_heads, self.embed_dim // self.num_heads
-            ).transpose(1, 2).detach()
+            )
+        if torch.cuda.is_available():
+            return positional_embedding.transpose(1, 2).to(self.device).detach()
+        else:
+            return positional_embedding.transpose(1, 2).detach()
+
+    @staticmethod
+    def _flatten_reanalysis_positions(start_pos, append_terminal: bool = False):
+        """Normalize replay positions without assuming a NumPy-only caller.
+
+        Older reanalysis callers supplied a ``[B, H]`` matrix of action timesteps and relied on
+        this method to append the H+1 observation position. Newer callers already supply the
+        flattened ``[B * (H+1)]`` root positions. Preserve both representations and, crucially,
+        do not concatenate a two-dimensional padding column onto a one-dimensional root vector.
+        """
+        if isinstance(start_pos, torch.Tensor):
+            positions = start_pos.detach().cpu().numpy()
+        else:
+            positions = np.asarray(start_pos)
+        if positions.ndim == 0:
+            return int(positions.item())
+        if append_terminal and positions.ndim > 1:
+            padding = np.zeros((*positions.shape[:-1], 1), dtype=positions.dtype)
+            positions = np.concatenate((positions, padding), axis=-1)
+        return positions.reshape(-1).astype(np.int64, copy=False)
 
     def forward(
         self,
@@ -492,10 +1158,6 @@ class WorldModel(nn.Module):
             # Otherwise, use a single value for previous steps.
             prev_steps = 0 if past_keys_values is None else past_keys_values.size
 
-        # Reset valid context lengths during initial inference phase.
-        if is_init_infer:
-            valid_context_lengths = None
-
         # sequences: torch.Tensor  # Output sequence to feed into transformer
         # num_steps: int           # Number of timesteps in the sequence
         # start_pos_adjusted: Union[int, List[int]]  # Adjusted starting position index for positional encoding
@@ -510,7 +1172,31 @@ class WorldModel(nn.Module):
             if len(obs_embeddings.shape) == 2:
                 obs_embeddings = obs_embeddings.unsqueeze(1)
             num_steps = obs_embeddings.size(1)
-            
+
+            # [FIX] Check for edge case where num_steps is 0
+            if num_steps == 0:
+                import logging
+                logger = logging.getLogger(__name__)
+                logger.warning(
+                    f"[ZERO_STEPS_ERROR] obs_embeddings has size(1)=0. "
+                    f"Shape: {obs_embeddings.shape}, is_init_infer: {is_init_infer}, "
+                    f"kvcache_independent: {kvcache_independent}. "
+                    f"This usually indicates an issue in the KV cache or latent state extraction. "
+                    f"Returning dummy outputs with correct shapes."
+                )
+                # Return outputs with shape [batch, 1, ...] to allow squeeze(1) to work
+                # Important: logits_value and logits_rewards need support_size dimension
+                batch_size = obs_embeddings.shape[0]
+                support_size = self.config.support_size
+                return WorldModelOutput(
+                    torch.zeros(batch_size, 1, self.config.embed_dim, device=self.device),
+                    torch.zeros(batch_size, 1, self.num_observations_tokens, device=self.device),
+                    torch.zeros(batch_size, 1, support_size, device=self.device),  # logits_rewards
+                    None,  # logits_ends
+                    torch.zeros(batch_size, 1, self.config.action_space_size, device=self.device),  # logits_policy
+                    torch.zeros(batch_size, 1, support_size, device=self.device),  # logits_value
+                )
+
             if not self.config.rotary_emb:
                 # Add traditional position embeddings if not using rotary embeddings.
                 sequences = self._add_position_embeddings(
@@ -526,11 +1212,13 @@ class WorldModel(nn.Module):
                         # During reanalyze phase in initial inference, adjust start_pos:
                         # Multiply by 2 because timestep only counts observations,
                         # but the sequence contains both observations and actions.
-                        start_pos_adjusted = start_pos * 2
-                        if not isinstance(start_pos_adjusted, (int, float)):
-                            # Pad zero if start_pos_adjusted is not a scalar.
-                            padding = np.zeros((start_pos_adjusted.shape[0], 1), dtype=start_pos_adjusted.dtype)
-                            start_pos_adjusted = np.concatenate([start_pos_adjusted, padding], axis=1).reshape(-1)
+                        positions = self._flatten_reanalysis_positions(
+                            start_pos, append_terminal=True
+                        )
+                        start_pos_adjusted = (
+                            positions * 2 if isinstance(positions, int)
+                            else (positions * 2).tolist()
+                        )
                     else:
                         # For regular initial inference, adjust start_pos accordingly.
                         if isinstance(start_pos, (int, float)):
@@ -540,14 +1228,18 @@ class WorldModel(nn.Module):
                 else:
                     # For recurrent inference (non-init), calculate the correct positional index.
                     if self.reanalyze_phase:
-                        # In reanalyze phase, start_pos for batch mode might be an array that needs padding.
-                        if not isinstance(start_pos, (int, float)):
-                            padding = np.zeros((start_pos.shape[0], 1), dtype=start_pos.dtype)
-                            start_pos_adjusted = np.concatenate([start_pos, padding], axis=1).reshape(-1)
-                        # Ensure search_depth length matches adjusted start_pos.
-                        assert len(search_depth) == len(start_pos_adjusted)
+                        positions = self._flatten_reanalysis_positions(start_pos)
+                        depths = np.asarray(search_depth, dtype=np.int64).reshape(-1)
+                        if isinstance(positions, int):
+                            positions = np.full(depths.size, positions, dtype=np.int64)
+                        if depths.size != positions.size:
+                            raise ValueError(
+                                'Reanalysis search_depth and root positions must align: '
+                                f'{depths.size} != {positions.size}.'
+                            )
                         start_pos_adjusted = [
-                            (search_depth[i] + pos + 1) * 2 + 1 for i, pos in enumerate(start_pos_adjusted)
+                            (int(depth) + int(pos) + 1) * 2 + 1
+                            for depth, pos in zip(depths, positions)
                         ]
                     else:
                         start_pos_adjusted = [
@@ -566,6 +1258,17 @@ class WorldModel(nn.Module):
                 if len(act_tokens.shape) == 3:
                     act_tokens = act_tokens.squeeze(1)
                 num_steps = act_tokens.size(1)
+                # [FIX] Clamp action tokens to valid range to prevent CUDA assertion
+                # Action tokens must be in range [0, action_space_size-1]
+                if act_tokens.max() >= self.config.action_space_size or act_tokens.min() < 0:
+                    import logging
+                    logger = logging.getLogger(__name__)
+                    logger.warning(
+                        f"[ACTION_TOKEN_CLAMP] Invalid action tokens detected: "
+                        f"min={act_tokens.min().item()}, max={act_tokens.max().item()}, "
+                        f"action_space_size={self.config.action_space_size}. Clamping to valid range."
+                    )
+                    act_tokens = torch.clamp(act_tokens, 0, self.config.action_space_size - 1)
             # Convert action tokens to embeddings using the action embedding table.
             act_embeddings = self.act_embedding_table(act_tokens)
             if not self.config.rotary_emb:
@@ -579,10 +1282,13 @@ class WorldModel(nn.Module):
                 if is_init_infer:
                     if self.reanalyze_phase:
                         # In reanalyze phase during initial inference, the action tokens represent the current timestep.
-                        start_pos_adjusted = start_pos * 2 + 1
-                        if not isinstance(start_pos_adjusted, (int, float)):
-                            padding = np.zeros((start_pos_adjusted.shape[0], 1), dtype=start_pos_adjusted.dtype)
-                            start_pos_adjusted = np.concatenate([start_pos_adjusted, padding], axis=1).reshape(-1)
+                        positions = self._flatten_reanalysis_positions(
+                            start_pos, append_terminal=True
+                        )
+                        start_pos_adjusted = (
+                            positions * 2 + 1 if isinstance(positions, int)
+                            else (positions * 2 + 1).tolist()
+                        )
                     else:
                         # For regular initial inference using action tokens, adjust start_pos by subtracting 1.
                         if isinstance(start_pos, (int, float)):
@@ -592,12 +1298,18 @@ class WorldModel(nn.Module):
                 else:
                     # During recurrent inference for action tokens.
                     if self.reanalyze_phase:
-                        if not isinstance(start_pos, (int, float)):
-                            padding = np.zeros((start_pos.shape[0], 1), dtype=start_pos.dtype)
-                            start_pos_adjusted = np.concatenate([start_pos, padding], axis=1).reshape(-1)
-                        assert len(search_depth) == len(start_pos_adjusted)
+                        positions = self._flatten_reanalysis_positions(start_pos)
+                        depths = np.asarray(search_depth, dtype=np.int64).reshape(-1)
+                        if isinstance(positions, int):
+                            positions = np.full(depths.size, positions, dtype=np.int64)
+                        if depths.size != positions.size:
+                            raise ValueError(
+                                'Reanalysis search_depth and root positions must align: '
+                                f'{depths.size} != {positions.size}.'
+                            )
                         start_pos_adjusted = [
-                            (search_depth[i] + pos + 1) * 2 + 1 for i, pos in enumerate(start_pos_adjusted)
+                            (int(depth) + int(pos) + 1) * 2 + 1
+                            for depth, pos in zip(depths, positions)
                         ]
                     else:
                         start_pos_adjusted = [
@@ -626,11 +1338,20 @@ class WorldModel(nn.Module):
         logits_observations = self.head_observations(x, num_steps=num_steps, prev_steps=prev_steps)
         logits_rewards = self.head_rewards(x, num_steps=num_steps, prev_steps=prev_steps)
         logits_policy = self.head_policy(x, num_steps=num_steps, prev_steps=prev_steps)
+
+        # ==================== [NEW] Advanced Policy Logits Control ====================
+        # Apply configurable policy logits control to prevent explosion
+        # Multiple methods available: hard, soft_tanh, soft_sigmoid, normalize_max, etc.
+        if self.use_policy_logits_clip:
+            logits_policy = self._apply_policy_logits_control(logits_policy)
+        # ================================================================================
+
         logits_value = self.head_value(x, num_steps=num_steps, prev_steps=prev_steps)
 
         # The 'logits_ends' is intentionally set to None.
         return WorldModelOutput(x, logits_observations, logits_rewards, None, logits_policy, logits_value)
 
+    #@profile
     def _add_position_embeddings(self, embeddings, prev_steps, num_steps, kvcache_independent, is_init_infer,
                                  valid_context_lengths):
         """
@@ -648,17 +1369,44 @@ class WorldModel(nn.Module):
         """
         if kvcache_independent:
             steps_indices = prev_steps + torch.arange(num_steps, device=embeddings.device)
-            position_embeddings = self.pos_emb(steps_indices).view(-1, num_steps, embeddings.shape[-1])
+            position_embeddings = self._lookup_position_embeddings(steps_indices).view(
+                -1, num_steps, embeddings.shape[-1]
+            )
             return embeddings + position_embeddings
         else:
-            if is_init_infer:
-                return embeddings + self.pos_emb(prev_steps + torch.arange(num_steps, device=self.device))
+            if is_init_infer and valid_context_lengths is None:
+                return embeddings + self._lookup_position_embeddings(
+                    prev_steps + torch.arange(num_steps, device=self.device)
+                )
             else:
-                valid_context_lengths = torch.tensor(self.keys_values_wm_size_list_current, device=self.device)
-                position_embeddings = self.pos_emb(
-                    valid_context_lengths + torch.arange(num_steps, device=self.device)).unsqueeze(1)
+                if valid_context_lengths is None:
+                    valid_context_lengths = self.keys_values_wm_size_list_current
+                valid_context_lengths = torch.as_tensor(
+                    valid_context_lengths, device=self.device, dtype=torch.long
+                ).reshape(-1, 1)
+                position_embeddings = self._lookup_position_embeddings(
+                    valid_context_lengths + torch.arange(num_steps, device=self.device).unsqueeze(0)
+                )
                 return embeddings + position_embeddings
 
+    def _lookup_position_embeddings(self, position_indices: torch.Tensor) -> torch.Tensor:
+        """Lookup positions, extrapolating the one bootstrap-only position checkpoint-compatibly.
+
+        ``pos_emb`` historically contains exactly ``H * tokens_per_block`` rows. A correct target
+        sequence additionally ends in the H+1 observation tokens. Extending the parameter itself
+        would make all existing checkpoints shape-incompatible, so positions beyond the learned
+        table use a linear continuation of its last two rows.
+        """
+        table_size = self.pos_emb.num_embeddings
+        if table_size < 2:
+            return self.pos_emb(position_indices.clamp(max=table_size - 1))
+        clamped_indices = position_indices.clamp(max=table_size - 1)
+        embeddings = self.pos_emb(clamped_indices)
+        overflow = (position_indices - (table_size - 1)).clamp_min(0).to(embeddings.dtype).unsqueeze(-1)
+        slope = self.pos_emb.weight[-1] - self.pos_emb.weight[-2]
+        return embeddings + overflow * slope
+
+    #@profile
     def _process_obs_act_combined_cont(self, obs_embeddings_or_act_tokens, prev_steps):
         """
         Process combined observation embeddings and action tokens.
@@ -671,10 +1419,9 @@ class WorldModel(nn.Module):
         """
         obs_embeddings, act_tokens = obs_embeddings_or_act_tokens['obs_embeddings_and_act_tokens']
         if len(obs_embeddings.shape) == 3:
-            obs_embeddings = obs_embeddings.view(act_tokens.shape[0], act_tokens.shape[1], self.num_observations_tokens,
-                                                 -1)
-
-        num_steps = int(obs_embeddings.size(1) * (obs_embeddings.size(2) + 1))
+            obs_embeddings = obs_embeddings.contiguous().view(
+                act_tokens.shape[0], -1, self.num_observations_tokens, obs_embeddings.shape[-1]
+            )
         if self.continuous_action_space:
             act_tokens = act_tokens.float()
             if len(act_tokens.shape) == 2:  # TODO
@@ -683,21 +1430,33 @@ class WorldModel(nn.Module):
         # B, L, E
         act_embeddings = self.act_embedding_table(act_tokens)
 
-        B, L, K, E = obs_embeddings.size()
-        # B, L*2, E
-        obs_act_embeddings = torch.empty(B, L * (K + 1), E, device=self.device)
+        B, obs_steps, K, E = obs_embeddings.size()
+        action_steps = act_embeddings.size(1)
+        if obs_steps not in (action_steps, action_steps + 1):
+            raise ValueError(
+                f"Combined sequence requires the number of observation steps ({obs_steps}) to equal the "
+                f"number of action steps ({action_steps}) or exceed it by one."
+            )
+        has_final_observation = obs_steps == action_steps + 1
+        num_steps = action_steps * (K + 1) + (K if has_final_observation else 0)
+        obs_act_embeddings = torch.empty(B, num_steps, E, device=self.device, dtype=obs_embeddings.dtype)
 
-        for i in range(L):
+        for i in range(action_steps):
             obs = obs_embeddings[:, i, :, :]
             act = act_embeddings[:, i, :].unsqueeze(1)
             obs_act = torch.cat([obs, act], dim=1)
             obs_act_embeddings[:, i * (K + 1):(i + 1) * (K + 1), :] = obs_act
+        if has_final_observation:
+            obs_act_embeddings[:, action_steps * (K + 1):, :] = obs_embeddings[:, -1, :, :]
 
         return_result = obs_act_embeddings
         if not self.config.rotary_emb:
-            return_result += self.pos_emb(prev_steps + torch.arange(num_steps, device=self.device))
+            return_result += self._lookup_position_embeddings(
+                prev_steps + torch.arange(num_steps, device=self.device)
+            )
         return return_result, num_steps
 
+    #@profile
     def _process_obs_act_combined(self, obs_embeddings_or_act_tokens, prev_steps):
         """
         Process combined observation embeddings and action tokens.
@@ -710,24 +1469,35 @@ class WorldModel(nn.Module):
         """
         obs_embeddings, act_tokens = obs_embeddings_or_act_tokens['obs_embeddings_and_act_tokens']
         if len(obs_embeddings.shape) == 3:
-            obs_embeddings = obs_embeddings.view(act_tokens.shape[0], act_tokens.shape[1], self.num_observations_tokens,
-                                                 -1)
-
-        num_steps = int(obs_embeddings.size(1) * (obs_embeddings.size(2) + 1))
+            obs_embeddings = obs_embeddings.contiguous().view(
+                act_tokens.shape[0], -1, self.num_observations_tokens, obs_embeddings.shape[-1]
+            )
         act_embeddings = self.act_embedding_table(act_tokens)
 
-        B, L, K, E = obs_embeddings.size()
-        obs_act_embeddings = torch.empty(B, L * (K + 1), E, device=self.device)
+        B, obs_steps, K, E = obs_embeddings.size()
+        action_steps = act_embeddings.size(1)
+        if obs_steps not in (action_steps, action_steps + 1):
+            raise ValueError(
+                f"Combined sequence requires the number of observation steps ({obs_steps}) to equal the "
+                f"number of action steps ({action_steps}) or exceed it by one."
+            )
+        has_final_observation = obs_steps == action_steps + 1
+        num_steps = action_steps * (K + 1) + (K if has_final_observation else 0)
+        obs_act_embeddings = torch.empty(B, num_steps, E, device=self.device, dtype=obs_embeddings.dtype)
 
-        for i in range(L):
+        for i in range(action_steps):
             obs = obs_embeddings[:, i, :, :]
             act = act_embeddings[:, i, 0, :].unsqueeze(1)
             obs_act = torch.cat([obs, act], dim=1)
             obs_act_embeddings[:, i * (K + 1):(i + 1) * (K + 1), :] = obs_act
+        if has_final_observation:
+            obs_act_embeddings[:, action_steps * (K + 1):, :] = obs_embeddings[:, -1, :, :]
             
         return_result = obs_act_embeddings
         if not self.config.rotary_emb:
-            return_result += self.pos_emb(prev_steps + torch.arange(num_steps, device=self.device))
+            return_result += self._lookup_position_embeddings(
+                prev_steps + torch.arange(num_steps, device=self.device)
+            )
         return return_result, num_steps
 
     def _transformer_pass(self, sequences, past_keys_values, kvcache_independent, valid_context_lengths, start_pos: int = 0):
@@ -750,6 +1520,7 @@ class WorldModel(nn.Module):
         else:
             return self.transformer(sequences, past_keys_values, valid_context_lengths=valid_context_lengths, start_pos=start_pos)
 
+    #@profile
     @torch.no_grad()
     def reset_for_initial_inference(self, obs_act_dict: torch.FloatTensor, start_pos: int = 0) -> torch.FloatTensor:
         """
@@ -765,7 +1536,13 @@ class WorldModel(nn.Module):
             batch_obs = obs_act_dict['obs']  # obs_act_dict['obs'] is at timestep t
             batch_action = obs_act_dict['action'] # obs_act_dict['action'] is at timestep t
             batch_current_obs = obs_act_dict['current_obs'] # obs_act_dict['current_obs'] is at timestep t+1
+            ready_env_id = obs_act_dict.get('ready_env_id', None)
 
+        # A root is looked up by its encoded bytes. The per-env previous-image
+        # buffer is NCHW; normalize incoming Atari views to the same cuDNN path.
+        if batch_current_obs is not None and batch_current_obs.ndim == 4:
+            batch_obs = batch_obs.contiguous()
+            batch_current_obs = batch_current_obs.contiguous()
         # Encode observations to latent embeddings.
         obs_embeddings = self.tokenizer.encode_to_obs_embeddings(batch_obs)
 
@@ -776,7 +1553,7 @@ class WorldModel(nn.Module):
             # print(f"current_obs_embeddings.device: {current_obs_embeddings.device}")
             self.latent_state = current_obs_embeddings
             outputs_wm = self.wm_forward_for_initial_infererence(obs_embeddings, batch_action,
-                                                                                   current_obs_embeddings, start_pos)
+                                                                 current_obs_embeddings, start_pos, ready_env_id)
         else:
             # ================ calculate the target value in Train phase or calculate the target policy in reanalyze phase ================
             self.latent_state = obs_embeddings
@@ -784,10 +1561,92 @@ class WorldModel(nn.Module):
 
         return outputs_wm, self.latent_state
 
+    @staticmethod
+    def _slice_batch(value, indices: List[int]):
+        """Select batch entries from tensors, arrays, or Python sequences."""
+        if value is None:
+            return None
+        if isinstance(value, (torch.Tensor, np.ndarray)):
+            return value[indices]
+        return [value[index] for index in indices]
+
+    @staticmethod
+    def _start_pos_value(value, index: int) -> int:
+        """Read one scalar position from scalar or batched input."""
+        if isinstance(value, (int, float)):
+            return int(value)
+        item = value[index]
+        return int(item.item()) if hasattr(item, 'item') else int(item)
+
+    @staticmethod
+    def _merge_output_tensor(
+            chunks: List[Tuple[List[int], WorldModelOutput]],
+            attr: str,
+            batch_size: int,
+    ) -> Optional[torch.Tensor]:
+        """Restore original batch order after mixed root handling."""
+        sample_tensor = getattr(chunks[0][1], attr)
+        if sample_tensor is None:
+            return None
+        for _, output in chunks[1:]:
+            source_tensor = getattr(output, attr)
+            if source_tensor is None:
+                return None
+            if source_tensor.shape[1:] != sample_tensor.shape[1:]:
+                if attr in {'output_sequence', 'logits_policy', 'logits_value'}:
+                    raise RuntimeError(
+                        f'Cannot merge mixed UniZero root batch: {attr} has incompatible shapes '
+                        f'{sample_tensor.shape[1:]} and {source_tensor.shape[1:]}.'
+                    )
+                logging.debug(
+                    'Skipping mixed root batch merge for auxiliary %s: '
+                    'incompatible shapes %s and %s.',
+                    attr,
+                    sample_tensor.shape[1:],
+                    source_tensor.shape[1:],
+                )
+                return None
+        merged = torch.empty(
+            (batch_size, *sample_tensor.shape[1:]),
+            dtype=sample_tensor.dtype,
+            device=sample_tensor.device,
+        )
+        for indices, output in chunks:
+            source_tensor = getattr(output, attr)
+            for local_index, batch_index in enumerate(indices):
+                merged[batch_index].copy_(source_tensor[local_index])
+        return merged
+
+    @classmethod
+    def _merge_world_model_outputs(
+            cls,
+            chunks: List[Tuple[List[int], WorldModelOutput]],
+            batch_size: int,
+    ) -> WorldModelOutput:
+        return WorldModelOutput(
+            **{
+                attr: cls._merge_output_tensor(chunks, attr, batch_size)
+                for attr in (
+                    'output_sequence',
+                    'logits_observations',
+                    'logits_rewards',
+                    'logits_ends',
+                    'logits_policy',
+                    'logits_value',
+                )
+            }
+        )
+
+    #@profile
     @torch.no_grad()
-    def wm_forward_for_initial_infererence(self, last_obs_embeddings: torch.LongTensor,
-                                                             batch_action=None,
-                                                             current_obs_embeddings=None, start_pos: int = 0) -> torch.FloatTensor:
+    def wm_forward_for_initial_infererence(
+            self,
+            last_obs_embeddings: torch.LongTensor,
+            batch_action=None,
+            current_obs_embeddings=None,
+            start_pos: int = 0,
+            ready_env_id: Optional[List[int]] = None
+    ) -> torch.FloatTensor:
         """
         Refresh key-value pairs with the initial latent state for inference.
 
@@ -798,7 +1657,23 @@ class WorldModel(nn.Module):
         Returns:
             - torch.FloatTensor: The outputs from the world model.
         """
+        # [FIX] Initialize outputs_wm to avoid UnboundLocalError if neither branch is taken
+        outputs_wm = None
+
         n, num_observations_tokens, _ = last_obs_embeddings.shape
+
+        if current_obs_embeddings is not None:
+            ready_env_num = current_obs_embeddings.shape[0]
+            if ready_env_id is None:
+                ready_env_id = list(range(ready_env_num))
+            else:
+                ready_env_id = [int(env_id) for env_id in ready_env_id]
+                if len(ready_env_id) != ready_env_num:
+                    raise ValueError(
+                        f"ready_env_id length ({len(ready_env_id)}) must match "
+                        f"current_obs_embeddings batch ({ready_env_num})."
+                    )
+            self.current_infer_env_ids = ready_env_id
         if n <= self.env_num and current_obs_embeddings is not None:
             # ================ Collect and Evaluation Phase ================
             if current_obs_embeddings is not None:
@@ -806,7 +1681,40 @@ class WorldModel(nn.Module):
                 if self.continuous_action_space:
                     first_step_flag = not isinstance(batch_action[0], np.ndarray)
                 else:
-                    first_step_flag = max(batch_action) == -1
+                    first_step_flags = [int(action) == -1 for action in batch_action]
+                    first_step_flag = any(first_step_flags)
+                    if first_step_flag and not all(first_step_flags):
+                        logging.debug(
+                            "Mixed first-step and continuing envs in one UniZero root batch; "
+                            "splitting the batch to preserve per-env KV-cache context."
+                        )
+                        first_indices = [idx for idx, flag in enumerate(first_step_flags) if flag]
+                        continuing_indices = [idx for idx, flag in enumerate(first_step_flags) if not flag]
+                        chunks = []
+                        if first_indices:
+                            chunks.append((
+                                first_indices,
+                                self.wm_forward_for_initial_infererence(
+                                    self._slice_batch(last_obs_embeddings, first_indices),
+                                    self._slice_batch(batch_action, first_indices),
+                                    self._slice_batch(current_obs_embeddings, first_indices),
+                                    self._slice_batch(start_pos, first_indices),
+                                    self._slice_batch(ready_env_id, first_indices),
+                                )
+                            ))
+                        if continuing_indices:
+                            chunks.append((
+                                continuing_indices,
+                                self.wm_forward_for_initial_infererence(
+                                    self._slice_batch(last_obs_embeddings, continuing_indices),
+                                    self._slice_batch(batch_action, continuing_indices),
+                                    self._slice_batch(current_obs_embeddings, continuing_indices),
+                                    self._slice_batch(start_pos, continuing_indices),
+                                    self._slice_batch(ready_env_id, continuing_indices),
+                                )
+                            ))
+                        self.current_infer_env_ids = ready_env_id
+                        return self._merge_world_model_outputs(chunks, ready_env_num)
                 if first_step_flag:
                     # ------------------------- First Step of an Episode -------------------------
                     self.keys_values_wm = self.transformer.generate_empty_keys_values(n=current_obs_embeddings.shape[0],
@@ -815,46 +1723,83 @@ class WorldModel(nn.Module):
                     outputs_wm = self.forward({'obs_embeddings': current_obs_embeddings},
                                               past_keys_values=self.keys_values_wm, is_init_infer=True, start_pos=start_pos)
 
+                    if self.rebuild_kv_window_from_tokens:
+                        self.keys_values_wm_token_context_list = [
+                            current_obs_embeddings[index].detach()
+                            for index in range(current_obs_embeddings.size(0))
+                        ]
+
                     # Copy and store keys_values_wm for a single environment
-                    self.update_cache_context(current_obs_embeddings, is_init_infer=True)
+                    self.update_cache_context(current_obs_embeddings, is_init_infer=True, env_ids=ready_env_id)
                 else:
                     # --------------------- Continuing an Episode (Multi-environment) ---------------------
                     # current_obs_embeddings is the new latent_state, containing information from ready_env_num environments
                     ready_env_num = current_obs_embeddings.shape[0]
                     self.keys_values_wm_list = []
                     self.keys_values_wm_size_list = []
+                    if self.rebuild_kv_window_from_tokens:
+                        self.keys_values_wm_token_context_list = []
 
                     for i in range(ready_env_num):
+                        cache_env_id = ready_env_id[i]
                         # Retrieve latent state for a single environment
                         # TODO: len(last_obs_embeddings) may smaller than len(current_obs_embeddings), because some environments may have done
 
                         state_single_env = last_obs_embeddings[i]
                         # Compute hash value using latent state for a single environment
-                        cache_key = hash_state(state_single_env.view(-1).cpu().numpy())  # last_obs_embeddings[i] is torch.Tensor
+                        cache_key = self._root_cache_key(state_single_env.view(-1).cpu().numpy())
 
+                        # ==================== Storage Layer Integration ====================
                         # Retrieve cached value
-                        cache_index = self.past_kv_cache_init_infer_envs[i].get(cache_key)
-                        if cache_index is not None:
-                            matched_value = self.shared_pool_init_infer[i][cache_index]
+                        if self.use_new_cache_manager:
+                            # NEW SYSTEM: Use KVCacheManager
+                            matched_value = self.kv_cache_manager.get_init_cache(env_id=cache_env_id, cache_key=cache_key)
                         else:
-                            matched_value = None
+                            # OLD SYSTEM: Use legacy cache dictionaries
+                            cache_index = self.past_kv_cache_init_infer_envs[cache_env_id].get(cache_key)
+                            if cache_index is not None:
+                                matched_value = self.shared_pool_init_infer[cache_env_id][cache_index]
+                            else:
+                                matched_value = None
+                        # =============================================================================
 
                         self.root_total_query_cnt += 1
                         if matched_value is not None:
                             # If a matching value is found, add it to the list
                             self.root_hit_cnt += 1
-                            # NOTE: deepcopy is needed because forward modifies matched_value in place
-                            self.keys_values_wm_list.append(self.custom_copy_kv_cache_to_shared_wm(matched_value))
+                            # ==================== BUG FIX: Cache Corruption Prevention ====================
+                            # Perform a deep copy because the transformer's forward pass modifies matched_value in-place.
+                            if self.use_new_cache_manager:
+                                # NEW SYSTEM: Use KeysValues.clone() for deep copy
+                                cached_copy = matched_value.clone()
+                                self.keys_values_wm_list.append(cached_copy)
+                            else:
+                                # OLD SYSTEM: Use custom_copy_kv_cache_to_shared_wm
+                                self.keys_values_wm_list.append(self.custom_copy_kv_cache_to_shared_wm(matched_value))
+                            # =============================================================================
                             self.keys_values_wm_size_list.append(matched_value.size)
+                            if self.rebuild_kv_window_from_tokens:
+                                token_context = self.past_token_context_init_infer_envs[cache_env_id].get(cache_key)
+                                if token_context is None:
+                                    raise RuntimeError(
+                                        'Found a root KV cache without its raw token context; '
+                                        'cache clearing/eviction must keep both stores synchronized.'
+                                    )
+                                self.keys_values_wm_token_context_list.append(token_context.clone())
                         else:
                             # Reset using zero values
                             self.keys_values_wm_single_env = self.transformer.generate_empty_keys_values(n=1, max_tokens=self.context_length)
                             # If using RoPE positional encoding, then at reset, the pos_embed should use the absolute position start_pos[i].
                             outputs_wm = self.forward({'obs_embeddings': state_single_env.unsqueeze(0)},
                                                       past_keys_values=self.keys_values_wm_single_env,
-                                                      is_init_infer=True, start_pos=start_pos[i].item())
+                                                      is_init_infer=True,
+                                                      start_pos=self._start_pos_value(start_pos, i))
                             self.keys_values_wm_list.append(self.keys_values_wm_single_env)
-                            self.keys_values_wm_size_list.append(1)
+                            self.keys_values_wm_size_list.append(self.keys_values_wm_single_env.size)
+                            if self.rebuild_kv_window_from_tokens:
+                                self.keys_values_wm_token_context_list.append(
+                                    state_single_env.detach().reshape(-1, self.embed_dim)
+                                )
 
                     # Input self.keys_values_wm_list, output self.keys_values_wm
                     self.keys_values_wm_size_list_current = self.trim_and_pad_kv_cache(is_init_infer=True)
@@ -878,50 +1823,100 @@ class WorldModel(nn.Module):
                         act_tokens = torch.from_numpy(np.array(batch_action)).to(last_obs_embeddings.device).unsqueeze(1)
                     else:
                         act_tokens = torch.from_numpy(np.array(batch_action)).to(last_obs_embeddings.device).unsqueeze(-1)
+
+                    if self.rebuild_kv_window_from_tokens:
+                        embedded_actions = self.act_embedding_table(act_tokens.squeeze(1))
+                        self._append_inference_token_context(embedded_actions)
                     
-                    outputs_wm = self.forward({'act_tokens': act_tokens}, past_keys_values=self.keys_values_wm,
-                                              is_init_infer=True, start_pos=start_pos)
+                    outputs_wm = self.forward(
+                        {'act_tokens': act_tokens},
+                        past_keys_values=self.keys_values_wm,
+                        is_init_infer=True,
+                        valid_context_lengths=self._variable_context_lengths(
+                            self.keys_values_wm_size_list_current
+                        ),
+                        start_pos=start_pos,
+                    )
+                    self.keys_values_wm_size_list_current = [
+                        size + 1 for size in self.keys_values_wm_size_list_current
+                    ]
                     outputs_wm = self.forward({'obs_embeddings': current_obs_embeddings},
-                                              past_keys_values=self.keys_values_wm, is_init_infer=True, start_pos=start_pos)
+                                              past_keys_values=self.keys_values_wm, is_init_infer=True,
+                                              valid_context_lengths=self._variable_context_lengths(
+                                                  self.keys_values_wm_size_list_current
+                                              ),
+                                              start_pos=start_pos)
+                    self.keys_values_wm_size_list_current = [
+                        size + 1 for size in self.keys_values_wm_size_list_current
+                    ]
+                    if self.rebuild_kv_window_from_tokens:
+                        self._append_inference_token_context(current_obs_embeddings)
 
                     # Copy and store keys_values_wm for a single environment
-                    self.update_cache_context(current_obs_embeddings, is_init_infer=True)
+                    self.update_cache_context(
+                        current_obs_embeddings,
+                        is_init_infer=True,
+                        valid_context_lengths=self.keys_values_wm_size_list_current,
+                        env_ids=ready_env_id,
+                    )
 
         elif batch_action is not None and current_obs_embeddings is None:
             # ================ calculate the target value in Train phase or calculate the target policy in reanalyze phase ================
             # [192, 16, 64] -> [32, 6, 16, 64]
             last_obs_embeddings = last_obs_embeddings.contiguous().view(batch_action.shape[0], -1, num_observations_tokens,
-                                                          self.obs_per_embdding_dim)  # (BL, K) for unroll_step=1
+                                                          self.config.embed_dim)  # (BL, K) for unroll_step=1
 
-            last_obs_embeddings = last_obs_embeddings[:, :-1, :]
+            include_final_observation = self.reanalyze_phase
+            if not include_final_observation:
+                # Regular reward/value target construction discards target[:, -1]
+                # before the learner loss. Preserve its historical 2H-token path
+                # and avoid paying for an unused bootstrap prediction.
+                last_obs_embeddings = last_obs_embeddings[:, :-1, :]
             batch_action = torch.from_numpy(batch_action).to(last_obs_embeddings.device)
             if self.continuous_action_space:
                 act_tokens = batch_action
             else:
                 act_tokens = rearrange(batch_action, 'b l -> b l 1')
 
-            # select the last timestep for each sample
-            # This will select the last column while keeping the dimensions unchanged, and the target policy/value in the final step itself is not used.
-            last_steps_act = act_tokens[:, -1:, :]
-            act_tokens = torch.cat((act_tokens, last_steps_act), dim=1)
-
             # Each sample in the batch (last_obs_embeddings, act_tokens) corresponds to the same time step, and start_pos also corresponds to each sample's respective t.
             outputs_wm = self.forward({'obs_embeddings_and_act_tokens': (last_obs_embeddings, act_tokens)}, start_pos=start_pos)
 
-            # select the last timestep for each sample
-            last_steps_value = outputs_wm.logits_value[:, -1:, :]
-            outputs_wm.logits_value = torch.cat((outputs_wm.logits_value, last_steps_value), dim=1)
-
-            last_steps_policy = outputs_wm.logits_policy[:, -1:, :]
-            outputs_wm.logits_policy = torch.cat((outputs_wm.logits_policy, last_steps_policy), dim=1)
+            if include_final_observation:
+                expected_target_steps = act_tokens.size(1) + 1
+                if (outputs_wm.logits_value.size(1) != expected_target_steps or
+                        outputs_wm.logits_policy.size(1) != expected_target_steps):
+                    raise RuntimeError(
+                        "UniZero buffer reanalysis must produce one value/policy prediction for every "
+                        f"observation step: expected {expected_target_steps}, "
+                        f"got value={outputs_wm.logits_value.size(1)} "
+                        f"and policy={outputs_wm.logits_policy.size(1)}."
+                    )
+            else:
+                # Keep the H+1 return shape expected by the buffer. The learner
+                # explicitly slices this final placeholder with target[:, :-1].
+                outputs_wm.logits_value = torch.cat(
+                    (outputs_wm.logits_value, outputs_wm.logits_value[:, -1:, :]), dim=1
+                )
+                outputs_wm.logits_policy = torch.cat(
+                    (outputs_wm.logits_policy, outputs_wm.logits_policy[:, -1:, :]), dim=1
+                )
 
             # Reshape your tensors
             # outputs_wm.logits_value.shape (B, H, 101) = (B*H, 101)
             outputs_wm.logits_value = rearrange(outputs_wm.logits_value, 'b t e -> (b t) e')
             outputs_wm.logits_policy = rearrange(outputs_wm.logits_policy, 'b t e -> (b t) e')
+        else:
+            # [FIX] Handle unexpected case where neither branch is taken
+            raise ValueError(
+                f"Unexpected state in wm_forward_for_initial_infererence: "
+                f"n={n}, env_num={self.env_num}, "
+                f"batch_action={'None' if batch_action is None else 'provided'}, "
+                f"current_obs_embeddings={'None' if current_obs_embeddings is None else 'provided'}"
+            )
 
         return outputs_wm
 
+    #@profile
     @torch.no_grad()
     def forward_initial_inference(self, obs_act_dict, start_pos: int = 0):
         """
@@ -934,14 +1929,24 @@ class WorldModel(nn.Module):
         """
         # UniZero has context in the root node
         outputs_wm, latent_state = self.reset_for_initial_inference(obs_act_dict, start_pos)
-        self.past_kv_cache_recurrent_infer.clear()
+
+        # ==================== BUG FIX: Clear Cache Using Correct API ====================
+        if self.use_new_cache_manager:
+            # NEW SYSTEM: Clear recurrent cache using KVCacheManager
+            self.kv_cache_manager.clear_recur_cache()
+        else:
+            # OLD SYSTEM: Clear using legacy attribute
+            self.past_kv_cache_recurrent_infer.clear()
+        self.past_token_context_recurrent_infer.clear()
+        # =============================================================================
 
         return (outputs_wm.output_sequence, latent_state, outputs_wm.logits_rewards,
                 outputs_wm.logits_policy, outputs_wm.logits_value)
 
+    #@profile
     @torch.no_grad()
     def forward_recurrent_inference(self, state_action_history, simulation_index=0,
-                                    search_depth=[], start_pos: int = 0):
+                                    search_depth=None, start_pos: int = 0, parent_node_ids=None):
         """
         Perform recurrent inference based on the state-action history.
 
@@ -953,11 +1958,21 @@ class WorldModel(nn.Module):
             - tuple: A tuple containing output sequence, updated latent state, reward, logits policy, and logits value.
         """
         latest_state, action = state_action_history[-1]
+        search_depth = [] if search_depth is None else search_depth
         ready_env_num = latest_state.shape[0]
+
+        if self.mcts_cache_by_node:
+            if parent_node_ids is None or len(parent_node_ids) != ready_env_num:
+                raise ValueError('Node-keyed MCTS requires one parent node ID per root')
+            for index, (expansion, root) in enumerate(parent_node_ids):
+                if int(root) != index or not 0 <= int(expansion) <= simulation_index:
+                    raise ValueError(f'Invalid parent node ID {(expansion, root)} at simulation {simulation_index}')
 
         self.keys_values_wm_list = []
         self.keys_values_wm_size_list = []
-        self.keys_values_wm_size_list = self.retrieve_or_generate_kvcache(latest_state, ready_env_num, simulation_index, start_pos)
+        self.keys_values_wm_size_list = self.retrieve_or_generate_kvcache(
+            latest_state, ready_env_num, simulation_index, start_pos, parent_node_ids=parent_node_ids
+        )
 
         latent_state_list = []
         if not self.continuous_action_space:
@@ -985,12 +2000,27 @@ class WorldModel(nn.Module):
         self.keys_values_wm_size_list = self.trim_and_pad_kv_cache(is_init_infer=False)
         self.keys_values_wm_size_list_current = self.keys_values_wm_size_list
 
+        # [FIX] Clamp BEFORE using in forward pass to prevent index overflow
+        self.keys_values_wm_size_list_current = [
+            min(i, self.config.max_tokens - 1)
+            for i in self.keys_values_wm_size_list_current
+        ]
+
         for k in range(2):
             # action_token obs_token
             if k == 0:
                 obs_embeddings_or_act_tokens = {'act_tokens': token}
+                if self.rebuild_kv_window_from_tokens:
+                    action_tokens = torch.as_tensor(token, device=self.device)
+                    if action_tokens.ndim == 3:
+                        action_tokens = action_tokens.squeeze(1)
+                    self._append_inference_token_context(
+                        self.act_embedding_table(action_tokens)
+                    )
             else:
                 obs_embeddings_or_act_tokens = {'obs_embeddings': token}
+                if self.rebuild_kv_window_from_tokens:
+                    self._append_inference_token_context(token)
 
             # Perform forward pass
             outputs_wm = self.forward(
@@ -998,11 +2028,20 @@ class WorldModel(nn.Module):
                 past_keys_values=self.keys_values_wm,
                 kvcache_independent=False,
                 is_init_infer=False,
+                valid_context_lengths=self._variable_context_lengths(
+                    self.keys_values_wm_size_list_current
+                ),
                 start_pos=start_pos,
                 search_depth=search_depth # List containing depth of latent states in the search tree. 
             )
 
-            self.keys_values_wm_size_list_current = [i + 1 for i in self.keys_values_wm_size_list_current]
+            # [FIX] Clamp KV cache size to prevent exceeding max_tokens
+            # This prevents CUDA assertion errors in position embedding access
+            # During MCTS simulation, KV cache can accumulate beyond max_tokens
+            self.keys_values_wm_size_list_current = [
+                min(i + 1, self.config.max_tokens - 1)
+                for i in self.keys_values_wm_size_list_current
+            ]
 
             if k == 0:
                 reward = outputs_wm.logits_rewards  # (B,)
@@ -1013,7 +2052,8 @@ class WorldModel(nn.Module):
                     token = token.unsqueeze(1)  # (8,1024) -> (8,1,1024)
                 latent_state_list.append(token)
 
-        del self.latent_state  # Very important to minimize cuda memory usage
+        # Contextual replay can seed roots directly without initial_inference,
+        # so latent_state need not exist yet. Assignment releases any old tensor.
         self.latent_state = torch.cat(latent_state_list, dim=1)  # (B, K)
 
         self.update_cache_context(
@@ -1025,6 +2065,51 @@ class WorldModel(nn.Module):
         return (outputs_wm.output_sequence, self.latent_state, reward, outputs_wm.logits_policy, outputs_wm.logits_value)
 
 
+    @staticmethod
+    def _variable_context_lengths(context_lengths: List[int]) -> Optional[List[int]]:
+        """Return lengths only for a batch that actually contains left padding."""
+        if not context_lengths or min(context_lengths) == max(context_lengths):
+            return None
+        return context_lengths
+
+    def _append_inference_token_context(self, tokens: torch.Tensor) -> None:
+        """Append one or more raw embedded tokens to each active cache history."""
+        if tokens.ndim == 2:
+            tokens = tokens.unsqueeze(1)
+        if tokens.ndim != 3:
+            raise ValueError(f'Expected embedded tokens [B,T,E], got {tuple(tokens.shape)}.')
+        if len(self.keys_values_wm_token_context_list) != tokens.size(0):
+            raise RuntimeError(
+                'Token-context batch does not match the active KV-cache batch: '
+                f'{len(self.keys_values_wm_token_context_list)} vs {tokens.size(0)}.'
+            )
+        self.keys_values_wm_token_context_list = [
+            torch.cat((history, tokens[index].detach()), dim=0)
+            for index, history in enumerate(self.keys_values_wm_token_context_list)
+        ]
+
+    def _log_kv_padding_diagnostics(self) -> None:
+        """Log single-task cache padding and exact-reset counters."""
+        logging.info(
+            'KV-cache padding diagnostics: unequal_batches=%d/%d (%.4f), '
+            'padded_samples=%d/%d (%.4f), padding_tokens=%d, max_padding=%d, '
+            'root_hits=%d/%d (%.4f), exact_reset_batches=%d, exact_reset_samples=%d',
+            self.kv_padding_unequal_batches,
+            self.kv_padding_total_batches,
+            self.kv_padding_unequal_batches / self.kv_padding_total_batches,
+            self.kv_padding_padded_samples,
+            self.kv_padding_total_samples,
+            self.kv_padding_padded_samples / self.kv_padding_total_samples,
+            self.kv_padding_token_count,
+            self.kv_padding_max_tokens,
+            self.root_hit_cnt,
+            self.root_total_query_cnt,
+            self.root_hit_cnt / max(self.root_total_query_cnt, 1),
+            self.exact_kv_reset_batches,
+            self.exact_kv_reset_samples,
+        )
+
+    #@profile
     def trim_and_pad_kv_cache(self, is_init_infer=True) -> list:
         """
         Adjusts the key-value cache for each environment to ensure they all have the same size.
@@ -1040,6 +2125,16 @@ class WorldModel(nn.Module):
         """
         # Find the maximum size among all key-value caches
         max_size = max(self.keys_values_wm_size_list)
+        padding_sizes = [max_size - size for size in self.keys_values_wm_size_list]
+        self.kv_padding_total_batches += 1
+        self.kv_padding_total_samples += len(padding_sizes)
+        if any(padding_sizes):
+            self.kv_padding_unequal_batches += 1
+            self.kv_padding_padded_samples += sum(size > 0 for size in padding_sizes)
+            self.kv_padding_token_count += sum(padding_sizes)
+            self.kv_padding_max_tokens = max(self.kv_padding_max_tokens, max(padding_sizes))
+        if self.kv_padding_total_batches % 50000 == 0:
+            self._log_kv_padding_diagnostics()
 
         # Iterate over each layer of the transformer
         for layer in range(self.num_layers):
@@ -1077,8 +2172,52 @@ class WorldModel(nn.Module):
 
         return self.keys_values_wm_size_list
 
+    def mcts_root_token_contexts(self, roots):
+        """Retrieve the retained search prefix for each compact root in this batch."""
+        self._validate_open_loop_support('Batched MCTS edge inference')
+        if not self.mcts_cache_by_node or self.transformer.use_register_token:
+            raise ValueError('Batched MCTS edge inference requires node-keyed histories without register tokens')
+        contexts = []
+        env_ids = self.current_infer_env_ids
+        for root, latent in enumerate(roots):
+            env = int(env_ids[root]) if env_ids is not None and root < len(env_ids) else root
+            key = self._root_cache_key(latent)
+            history = self.past_token_context_init_infer_envs[env].get(key)
+            if history is None:
+                # Match the serial root-cache miss, including the first real observation.
+                history = torch.as_tensor(latent, device=self.device).reshape(-1, self.embed_dim)
+            elif self.reanalyze_phase and (env, key) in self._reanalysis_seeded_root_keys:
+                self._reanalysis_seeded_root_keys.remove((env, key))
+                self.reanalysis_root_seed_hit_count += 1
+            contexts.append(history)
+        return contexts
+
+    def predict_mcts_edges(self, contexts, actions):
+        """Score action edges and return observation-aligned histories for their children."""
+        outgoing = self.act_embedding_table(actions).unsqueeze(1)
+        rewards, states = self._learner_transition_heads(contexts, outgoing)
+        child_prefix = torch.cat((self._trim_open_loop_context(contexts), outgoing, states.unsqueeze(1)), dim=1)
+        policies, values = self._learner_root_heads(child_prefix)
+        return rewards, states, policies, values, self._trim_open_loop_context(child_prefix)
+
+    def begin_mcts_search(self):
+        """Give node identifiers a fresh search scope, preserving the real roots."""
+        if self.use_new_cache_manager:
+            self.kv_cache_manager.clear_recur_cache()
+        else:
+            self.past_kv_cache_recurrent_infer.clear()
+            self.shared_pool_index = 0
+            self.pool_idx_to_key_map_recur_infer = [None] * self.shared_pool_size_recur
+        self.past_token_context_recurrent_infer.clear()
+
+    @staticmethod
+    def _search_node_cache_key(expansion, root):
+        return ('mcts_node', int(expansion), int(root))
+
+    #@profile
     def update_cache_context(self, latent_state, is_init_infer=True, simulation_index=0,
-                             search_depth=[], valid_context_lengths=None):
+                             search_depth=None, valid_context_lengths=None,
+                             env_ids: Optional[List[int]] = None):
         """
         Update the cache context with the given latent state.
 
@@ -1092,12 +2231,56 @@ class WorldModel(nn.Module):
         if self.context_length <= 2:
             # No context to update if the context length is less than or equal to 2.
             return
+        if is_init_infer:
+            if env_ids is None:
+                env_ids = list(range(latent_state.size(0)))
+            else:
+                env_ids = [int(env_id) for env_id in env_ids]
+                if len(env_ids) != latent_state.size(0):
+                    raise ValueError(
+                        f"env_ids length ({len(env_ids)}) must match latent_state batch ({latent_state.size(0)})."
+                    )
+        if not is_init_infer:
+            effective_sizes = list(self.keys_values_wm_size_list_current)
+        else:
+            batched_size = self.keys_values_wm._keys_values[0]._k_cache._size
+            effective_sizes = [
+                int(valid_context_lengths[i]) if valid_context_lengths is not None else batched_size
+                for i in range(latent_state.size(0))
+            ]
+
+        exact_reset_batch = None
+        if self.exact_kv_window_reset or self.rebuild_kv_window_from_tokens:
+            exact_reset_batch = self._prepare_exact_cache_resets(
+                latent_state, effective_sizes
+            )
+        exact_reset_offsets = (
+            exact_reset_batch.offsets if exact_reset_batch is not None else {}
+        )
+        retained_token_contexts = (
+            exact_reset_batch.retained_contexts if exact_reset_batch is not None else {}
+        )
+
         for i in range(latent_state.size(0)):
             # ============ Iterate over each environment ============
-            cache_key = hash_state(latent_state[i].view(-1).cpu().numpy())  # latent_state[i] is torch.Tensor
+            cache_env_id = env_ids[i] if is_init_infer else i
+            cache_key = (
+                self._search_node_cache_key(simulation_index + 1, i)
+                if self.mcts_cache_by_node and not is_init_infer
+                else self._root_cache_key(latent_state[i].view(-1).cpu().numpy())
+            )
             context_length = self.context_length
 
-            if not is_init_infer:
+            effective_size = effective_sizes[i]
+
+            if i in exact_reset_offsets:
+                # Rebuild the exact retained raw window (or the configured
+                # latest-observation hard reset) instead of algebraically
+                # shifting contextual K/V projections.
+                self.keys_values_wm_single_env = self._copy_exact_cache_reset(
+                    exact_reset_batch, i
+                )
+            elif not is_init_infer:
                 # ============ Internal Node ============
                 # Retrieve KV from global KV cache self.keys_values_wm to single environment KV cache self.keys_values_wm_single_env, ensuring correct positional encoding
                 current_max_context_length = max(self.keys_values_wm_size_list_current)
@@ -1125,10 +2308,13 @@ class WorldModel(nn.Module):
                     self.keys_values_wm_single_env._keys_values[layer]._k_cache._cache = k_cache_padded.unsqueeze(0)
                     self.keys_values_wm_single_env._keys_values[layer]._v_cache._cache = v_cache_padded.unsqueeze(0)
                     # Update size of self.keys_values_wm_single_env
-                    self.keys_values_wm_single_env._keys_values[layer]._k_cache._size = \
-                        self.keys_values_wm_size_list_current[i]
-                    self.keys_values_wm_single_env._keys_values[layer]._v_cache._size = \
-                        self.keys_values_wm_size_list_current[i]
+                    # [FIX] Clamp size to prevent exceeding max_tokens
+                    safe_cache_size = min(
+                        max(0, self.keys_values_wm_size_list_current[i]),
+                        self.config.max_tokens - 1
+                    )
+                    self.keys_values_wm_single_env._keys_values[layer]._k_cache._size = safe_cache_size
+                    self.keys_values_wm_single_env._keys_values[layer]._v_cache._size = safe_cache_size
 
                     # ============ NOTE: Very Important ============
                     if self.keys_values_wm_single_env._keys_values[layer]._k_cache._size >= context_length - 1:
@@ -1169,22 +2355,29 @@ class WorldModel(nn.Module):
 
                 for layer in range(self.num_layers):
                     # ============ Apply trimming and padding to each layer of kv_cache ============
+                    batched_size = self.keys_values_wm._keys_values[layer]._k_cache._size
+                    effective_size = (
+                        int(valid_context_lengths[i]) if valid_context_lengths is not None else batched_size
+                    )
+                    trim_size = batched_size - effective_size
+                    k_cache_current = self.keys_values_wm._keys_values[layer]._k_cache._cache[i]
+                    v_cache_current = self.keys_values_wm._keys_values[layer]._v_cache._cache[i]
+                    if trim_size > 0:
+                        k_cache_current = F.pad(
+                            k_cache_current[:, trim_size:, :], (0, 0, 0, trim_size), "constant", 0
+                        )
+                        v_cache_current = F.pad(
+                            v_cache_current[:, trim_size:, :], (0, 0, 0, trim_size), "constant", 0
+                        )
 
-                    if self.keys_values_wm._keys_values[layer]._k_cache._size < context_length - 1:  # Keep only the last self.context_length-1 timesteps of context
+                    if effective_size < context_length - 1:  # Keep only the last self.context_length-1 timesteps of context
                         self.keys_values_wm_single_env._keys_values[layer]._k_cache._cache = \
-                        self.keys_values_wm._keys_values[layer]._k_cache._cache[i].unsqueeze(
-                            0)  # Shape torch.Size([2, 100, 512])
+                            k_cache_current.unsqueeze(0)
                         self.keys_values_wm_single_env._keys_values[layer]._v_cache._cache = \
-                        self.keys_values_wm._keys_values[layer]._v_cache._cache[i].unsqueeze(0)
-                        self.keys_values_wm_single_env._keys_values[layer]._k_cache._size = \
-                        self.keys_values_wm._keys_values[layer]._k_cache._size
-                        self.keys_values_wm_single_env._keys_values[layer]._v_cache._size = \
-                        self.keys_values_wm._keys_values[layer]._v_cache._size
+                            v_cache_current.unsqueeze(0)
+                        self.keys_values_wm_single_env._keys_values[layer]._k_cache._size = effective_size
+                        self.keys_values_wm_single_env._keys_values[layer]._v_cache._size = effective_size
                     else:
-                        # Assuming cache dimension is [batch_size, num_heads, sequence_length, features]
-                        k_cache_current = self.keys_values_wm._keys_values[layer]._k_cache._cache[i]
-                        v_cache_current = self.keys_values_wm._keys_values[layer]._v_cache._cache[i]
-
                         # Remove the first 2 steps, keep the last self.context_length-3 steps
                         k_cache_trimmed = k_cache_current[:, 2:context_length - 1, :]
                         v_cache_trimmed = v_cache_current[:, 2:context_length - 1, :]
@@ -1210,18 +2403,94 @@ class WorldModel(nn.Module):
                         self.keys_values_wm_single_env._keys_values[layer]._k_cache._size = context_length - 3
                         self.keys_values_wm_single_env._keys_values[layer]._v_cache._size = context_length - 3
 
-            if is_init_infer:
-                # Store the latest key-value cache for initial inference
-                cache_index = self.custom_copy_kv_cache_to_shared_init_envs(self.keys_values_wm_single_env, i)
-                self.past_kv_cache_init_infer_envs[i][cache_key] = cache_index
+            if self.use_new_cache_manager:
+                # NEW SYSTEM: Use KVCacheManager for cache storage
+                # The manager stores a private fixed-pool copy, so callers do not
+                # allocate an extra clone on every recurrent MCTS update.
+                if is_init_infer:
+                    # Store to per-environment init cache pool
+                    # Note: KVCacheManager automatically handles eviction logic (FIFO/LRU)
+                    self.kv_cache_manager.set_init_cache(
+                        env_id=cache_env_id,
+                        cache_key=cache_key,
+                        kv_cache=self.keys_values_wm_single_env
+                    )
+                else:
+                    # Store to global recurrent cache pool
+                    self.kv_cache_manager.set_recur_cache(
+                        cache_key=cache_key,
+                        kv_cache=self.keys_values_wm_single_env
+                    )
             else:
-                # Store the latest key-value cache for recurrent inference
-                cache_index = self.custom_copy_kv_cache_to_shared_recur(self.keys_values_wm_single_env)
-                self.past_kv_cache_recurrent_infer[cache_key] = cache_index
+                # OLD SYSTEM: Use legacy cache with manual eviction
+                if is_init_infer:
+                    # ==================== Active Eviction Fix Logic ====================
+                    # 1. Get the physical index that will be overwritten
+                    index_to_write = self.shared_pool_index_init_envs[cache_env_id]
+                    # 2. Use auxiliary list to find the old key stored at this index
+                    old_key_to_evict = self.pool_idx_to_key_map_init_envs[cache_env_id][index_to_write]
+                    # A repeated latent may now point to a newer slot. Only
+                    # evict a mapping still owned by the overwritten slot.
+                    if (old_key_to_evict is not None and
+                            self.past_kv_cache_init_infer_envs[cache_env_id].get(old_key_to_evict) == index_to_write):
+                        # Ensure the key to be deleted actually exists to avoid unexpected errors
+                        if old_key_to_evict in self.past_kv_cache_init_infer_envs[cache_env_id]:
+                            del self.past_kv_cache_init_infer_envs[cache_env_id][old_key_to_evict]
+                        self.past_token_context_init_infer_envs[cache_env_id].pop(
+                            old_key_to_evict, None
+                        )
 
+                    # Now it's safe to write new data
+                    cache_index = self.custom_copy_kv_cache_to_shared_init_envs(self.keys_values_wm_single_env, cache_env_id)
 
+                    # 4. Update both the main cache map and auxiliary list with new mapping
+                    self.past_kv_cache_init_infer_envs[cache_env_id][cache_key] = cache_index
+                    self.pool_idx_to_key_map_init_envs[cache_env_id][index_to_write] = cache_key
+                else:
+                    # ==================== RECURRENT INFER FIX ====================
+                    # 1. Get the physical index that will be overwritten
+                    index_to_write = self.shared_pool_index
+                    # 2. Use auxiliary list to find the old key stored at this index
+                    old_key_to_evict = self.pool_idx_to_key_map_recur_infer[index_to_write]
+                    # Old slots can retain duplicate keys from previous searches;
+                    # they must not evict a newer copy at a different index.
+                    if (old_key_to_evict is not None and
+                            self.past_kv_cache_recurrent_infer.get(old_key_to_evict) == index_to_write):
+                        if old_key_to_evict in self.past_kv_cache_recurrent_infer:
+                            del self.past_kv_cache_recurrent_infer[old_key_to_evict]
+                        self.past_token_context_recurrent_infer.pop(old_key_to_evict, None)
+
+                    # 4. Now it's safe to write new data
+                    cache_index = self.custom_copy_kv_cache_to_shared_recur(self.keys_values_wm_single_env)
+
+                    # 5. Update both the main cache map and auxiliary list with new mapping
+                    self.past_kv_cache_recurrent_infer[cache_key] = cache_index
+                    self.pool_idx_to_key_map_recur_infer[index_to_write] = cache_key
+            # =============================================================================
+
+            if self.rebuild_kv_window_from_tokens:
+                token_context = retained_token_contexts.get(
+                    i, self.keys_values_wm_token_context_list[i]
+                ).detach().clone()
+                if is_init_infer:
+                    self.past_token_context_init_infer_envs[cache_env_id][cache_key] = token_context
+                    if self.use_new_cache_manager:
+                        valid_keys = self.kv_cache_manager.init_pools[cache_env_id]._key_to_index
+                        for stale_key in (
+                            self.past_token_context_init_infer_envs[cache_env_id].keys() - valid_keys.keys()
+                        ):
+                            del self.past_token_context_init_infer_envs[cache_env_id][stale_key]
+                else:
+                    self.past_token_context_recurrent_infer[cache_key] = token_context
+                    if self.use_new_cache_manager:
+                        valid_keys = self.kv_cache_manager.recur_pool._key_to_index
+                        for stale_key in self.past_token_context_recurrent_infer.keys() - valid_keys.keys():
+                            del self.past_token_context_recurrent_infer[stale_key]
+
+    #@profile
     def retrieve_or_generate_kvcache(self, latent_state: list, ready_env_num: int,
-                                     simulation_index: int = 0, start_pos: int = 0) -> list:
+                                     simulation_index: int = 0, start_pos: int = 0,
+                                     parent_node_ids=None) -> list:
         """
         Retrieves or generates key-value caches for each environment based on the latent state.
 
@@ -1236,32 +2505,130 @@ class WorldModel(nn.Module):
         Returns:
             - list: Sizes of the key-value caches for each environment.
         """
+        # C++ replay reanalysis is chunked to this same online-search width. Keep the legacy
+        # no-cache fallback for custom/Python-tree callers that still submit a wider batch.
+        reanalysis_cache_enabled = self.reanalyze_phase and ready_env_num <= self.env_num
+        if not self.reanalyze_phase:
+            assert ready_env_num <= self.env_num, \
+                f'ready_env_num ({ready_env_num}) exceeds env_num ({self.env_num})'
+        if self.rebuild_kv_window_from_tokens:
+            self.keys_values_wm_token_context_list = []
+        node_cache = bool(getattr(self, 'mcts_cache_by_node', False))
+        if node_cache and (parent_node_ids is None or len(parent_node_ids) != ready_env_num):
+            raise ValueError('Node-keyed cache lookup requires one parent node ID per root')
         for index in range(ready_env_num):
             self.total_query_count += 1
+            cache_env_id = index
+            if self.current_infer_env_ids is not None and index < len(self.current_infer_env_ids):
+                cache_env_id = int(self.current_infer_env_ids[index])
             state_single_env = latent_state[index]  # latent_state[i] is np.array
-            cache_key = hash_state(state_single_env)
+            cache_key = self._root_cache_key(state_single_env)
 
-            if self.reanalyze_phase:
-                # TODO: check if this is correct
-                matched_value = None
-            else:
-                # Try to retrieve the cached value from past_kv_cache_init_infer_envs
-                cache_index = self.past_kv_cache_init_infer_envs[index].get(cache_key)
-                if cache_index is not None:
-                    matched_value = self.shared_pool_init_infer[index][cache_index]
+            matched_from_init_cache = False
+            if node_cache:
+                expansion, root = parent_node_ids[index]
+                matched_from_init_cache = int(expansion) == 0
+                if not matched_from_init_cache:
+                    cache_key = self._search_node_cache_key(expansion, root)
+                if self.use_new_cache_manager:
+                    matched_value = (
+                        self.kv_cache_manager.get_init_cache(cache_env_id, cache_key)
+                        if matched_from_init_cache else self.kv_cache_manager.get_recur_cache(cache_key)
+                    )
                 else:
+                    cache_map = (self.past_kv_cache_init_infer_envs[cache_env_id]
+                                 if matched_from_init_cache else self.past_kv_cache_recurrent_infer)
+                    pool = (self.shared_pool_init_infer[cache_env_id]
+                            if matched_from_init_cache else self.shared_pool_recur_infer)
+                    cache_index = cache_map.get(cache_key)
+                    matched_value = pool[cache_index] if cache_index is not None else None
+                if matched_value is None and not matched_from_init_cache:
+                    raise RuntimeError(f'Missing MCTS history for node {cache_key}; cannot reconstruct it from its latent')
+            elif self.reanalyze_phase:
+                # Seeded replay roots use per-root init pools, while descendants
+                # created earlier in this MCTS search use the recurrent pool.
+                if not reanalysis_cache_enabled:
                     matched_value = None
+                elif self.use_new_cache_manager:
+                    matched_value = self.kv_cache_manager.get_init_cache(cache_env_id, cache_key)
+                    matched_from_init_cache = matched_value is not None
+                    if matched_value is None:
+                        matched_value = self.kv_cache_manager.get_recur_cache(cache_key)
+                else:
+                    cache_index = self.past_kv_cache_init_infer_envs[cache_env_id].get(cache_key)
+                    matched_from_init_cache = cache_index is not None
+                    if cache_index is not None:
+                        matched_value = self.shared_pool_init_infer[cache_env_id][cache_index]
+                    else:
+                        recur_cache_index = self.past_kv_cache_recurrent_infer.get(cache_key)
+                        matched_value = (
+                            self.shared_pool_recur_infer[recur_cache_index]
+                            if recur_cache_index is not None else None
+                        )
+            else:
+                if self.use_new_cache_manager:
+                    # NEW SYSTEM: Use KVCacheManager's hierarchical_get for unified lookup
+                    matched_value = self.kv_cache_manager.hierarchical_get(env_id=cache_env_id, cache_key=cache_key)
 
-                # If not found, try to retrieve from past_kv_cache_recurrent_infer
-                if matched_value is None:
-                    matched_value = self.shared_pool_recur_infer[self.past_kv_cache_recurrent_infer.get(cache_key)]
+                    # Log cache miss (statistics are automatically handled by KVCacheManager)
+                    if matched_value is None:
+                        logging.debug(f"[NEW CACHE MISS] Not found for key={cache_key} in both init and recurrent cache.")
+                else:
+                    # OLD SYSTEM: Use legacy cache dictionaries and pools
+                    # Try to retrieve the cached value from past_kv_cache_init_infer_envs
+                    cache_index = self.past_kv_cache_init_infer_envs[cache_env_id].get(cache_key)
+                    if cache_index is not None:
+                        matched_value = self.shared_pool_init_infer[cache_env_id][cache_index]
+                    else:
+                        matched_value = None
+
+                    # Only try to find from recurrent_infer cache if not found in init_infer
+                    if matched_value is None:
+                        # Safely get the index from dictionary, it may return None
+                        recur_cache_index = self.past_kv_cache_recurrent_infer.get(cache_key)
+                        # Only use it to retrieve value from physical pool if the index is valid (not None)
+                        if recur_cache_index is not None:
+                            matched_value = self.shared_pool_recur_infer[recur_cache_index]
+
+                        if recur_cache_index is None:
+                            logging.debug(f"[OLD CACHE MISS] Not found for key={cache_key} in recurrent infer. Generating new cache.")
+                # =============================================================================
 
             if matched_value is not None:
                 # If a matching cache is found, add it to the lists
                 self.hit_count += 1
-                # Perform a deep copy because the transformer's forward pass might modify matched_value in-place
-                self.keys_values_wm_list.append(self.custom_copy_kv_cache_to_shared_wm(matched_value))
+                seeded_root_keys = getattr(self, '_reanalysis_seeded_root_keys', None)
+                seeded_root_key = (cache_env_id, cache_key)
+                if self.reanalyze_phase and seeded_root_keys and seeded_root_key in seeded_root_keys:
+                    seeded_root_keys.remove(seeded_root_key)
+                    self.reanalysis_root_seed_hit_count += 1
+                # Perform a deep copy because the transformer's forward pass modifies matched_value in-place.
+                # Without cloning, the original cache in init_pool or recur_pool would be polluted,
+                # causing incorrect predictions in subsequent queries.
+                if self.use_new_cache_manager:
+                    # NEW SYSTEM: Use KeysValues.clone() for deep copy
+                    cached_copy = matched_value.clone()
+                    self.keys_values_wm_list.append(cached_copy)
+                else:
+                    # OLD SYSTEM: Use custom_copy_kv_cache_to_shared_wm
+                    self.keys_values_wm_list.append(self.custom_copy_kv_cache_to_shared_wm(matched_value))
                 self.keys_values_wm_size_list.append(matched_value.size)
+                if self.rebuild_kv_window_from_tokens:
+                    if self.reanalyze_phase or node_cache:
+                        if matched_from_init_cache:
+                            token_context = self.past_token_context_init_infer_envs[cache_env_id].get(cache_key)
+                        else:
+                            token_context = self.past_token_context_recurrent_infer.get(cache_key)
+                    else:
+                        token_context = self.past_token_context_init_infer_envs[cache_env_id].get(cache_key)
+                        if token_context is None:
+                            token_context = self.past_token_context_recurrent_infer.get(cache_key)
+                    if token_context is None:
+                        raise RuntimeError(
+                            'Found a recurrent KV cache without its raw token context; '
+                            'cache clearing/eviction must keep both stores synchronized.'
+                        )
+                    self.keys_values_wm_token_context_list.append(token_context.clone())
             else:
                 # If no matching cache is found, generate a new one using zero reset
                 self.keys_values_wm_single_env = self.transformer.generate_empty_keys_values(
@@ -1270,52 +2637,119 @@ class WorldModel(nn.Module):
                 
                 # Determine the absolute start position based on the reanalyze phase flag.
                 if self.reanalyze_phase:
-                    num_rows, num_cols = start_pos.shape  # Original start_pos shape is (batch, num_columns)
-                    total_cols = num_cols + 1             # Each logical row is extended by one column.
-                    row_idx = index // total_cols
-                    col_idx = index % total_cols
-                    # If the column index equals the original number of columns, this indicates the added column; set to 0.
-                    start_pos_adjusted: int = 0 if col_idx == num_cols else int(start_pos[row_idx, col_idx])
+                    start_pos_adjusted = self._reanalysis_root_start_position(
+                        start_pos, index, ready_env_num
+                    )
                 else:
-                    start_pos_adjusted = int(start_pos[index].item())
+                    start_pos_adjusted = self._start_pos_value(start_pos, index)
 
                 self.forward(
                     {'obs_embeddings': torch.from_numpy(state_single_env).unsqueeze(0).to(self.device)},
                     past_keys_values=self.keys_values_wm_single_env, is_init_infer=True, start_pos=start_pos_adjusted
                 )
                 self.keys_values_wm_list.append(self.keys_values_wm_single_env)
-                self.keys_values_wm_size_list.append(1)
+                self.keys_values_wm_size_list.append(self.keys_values_wm_single_env.size)
+                if self.rebuild_kv_window_from_tokens:
+                    state_tensor = torch.as_tensor(
+                        state_single_env, device=self.device
+                    ).reshape(-1, self.embed_dim)
+                    self.keys_values_wm_token_context_list.append(state_tensor.detach())
 
         return self.keys_values_wm_size_list
+
+    @staticmethod
+    def _reanalysis_root_start_position(start_pos, root_index: int, root_count: int) -> int:
+        """Read an absolute position for one flattened replay-reanalysis root.
+
+        New callers provide all H+1 root positions directly.  The matrix fallback supports legacy
+        callers that provide only H action-aligned positions; its final observation continues from
+        the last real position instead of wrapping to episode position zero.
+        """
+        positions = torch.as_tensor(start_pos)
+        if positions.ndim == 0:
+            return int(positions.item())
+
+        flattened = positions.reshape(-1)
+        if flattened.numel() == root_count:
+            return int(flattened[root_index].item())
+
+        if positions.ndim == 2:
+            row_count, action_count = positions.shape
+            roots_per_row = action_count + 1
+            if row_count * roots_per_row == root_count:
+                row_index, column_index = divmod(root_index, roots_per_row)
+                if column_index < action_count:
+                    return int(positions[row_index, column_index].item())
+                if action_count == 0:
+                    return 0
+                return int(positions[row_index, -1].item()) + 1
+
+        raise ValueError(
+            'Cannot align replay-reanalysis positions with flattened roots: '
+            f'position_shape={tuple(positions.shape)}, root_count={root_count}.'
+        )
 
 
     def compute_loss(self, batch, target_tokenizer: Tokenizer = None, inverse_scalar_transform_handle=None,
                      **kwargs: Any) -> LossWithIntermediateLosses:
         start_pos = batch['timestep']
+        
         # Encode observations into latent state representations
         obs_embeddings = self.tokenizer.encode_to_obs_embeddings(batch['observations'])
 
-        # ========= for visual analysis =========
-        # Uncomment the lines below for visual analysis in Pong
-        # self.plot_latent_tsne_each_and_all_for_pong(obs_embeddings, suffix='pong_H10_H4_tsne')
-        # self.save_as_image_with_timestep(batch['observations'], suffix='pong_H10_H4_tsne')
-        # Uncomment the lines below for visual analysis in visual match
-        # self.plot_latent_tsne_each_and_all(obs_embeddings, suffix='visual_match_memlen1-60-15_tsne')
-        # self.save_as_image_with_timestep(batch['observations'], suffix='visual_match_memlen1-60-15_tsne')
+        # ======================== Logging for Analysis ========================
+        # This block calculates various metrics for model analysis if the corresponding config flag is enabled.
+        # These metrics help in debugging and understanding model behavior during training.
+        if self.analysis_dormant_ratio_weight_rank:
+            # --- Dormant Ratio Calculation ---
+            # Calculate the dormant ratio of the encoder to monitor neuron activity.
+            shape = batch['observations'].shape  # Original shape, e.g., (B, T, C, H, W)
+            # Reshape observations to create a single large batch for the encoder.
+            # E.g., (32, 5, 3, 64, 64) -> (160, 3, 64, 64)
+            inputs = batch['observations'].contiguous().view(-1, *shape[-3:])
+            
+            dormant_ratio_encoder_dict = calculate_dormant_ratio(
+                self.tokenizer.encoder, inputs.detach(), dormant_threshold=self.dormant_threshold
+            )
+            dormant_ratio_encoder = dormant_ratio_encoder_dict['global']
 
-        
-        # ========= logging for analysis =========
-        if self.analysis_dormant_ratio:
-            # Calculate dormant ratio of the encoder
-            shape = batch['observations'].shape  # (..., C, H, W)
-            inputs = batch['observations'].contiguous().view(-1, *shape[-3:])  # (32,5,3,64,64) -> (160,3,64,64)
-            dormant_ratio_encoder = cal_dormant_ratio(self.tokenizer.representation_network, inputs.detach(),
-                                                      percentage=self.dormant_threshold)
-            self.past_kv_cache_recurrent_infer.clear()
+            # --- Average Weight Magnitude Calculation ---
+            # Calculate the global average absolute weight magnitude for different model components.
+            # This is a useful metric for monitoring training stability.
+            avg_weight_mag_encoder = compute_average_weight_magnitude(self.tokenizer.encoder)
+            avg_weight_mag_transformer = compute_average_weight_magnitude(self.transformer)
+            avg_weight_mag_head = compute_average_weight_magnitude(self.head_dict)
+
+            # --- Effective Rank Calculation ---
+            # Calculate the effective rank of representations from specific layers in the encoder.
+            # This metric helps analyze the dimensionality and information content of the learned features.
+            # The 'representation_layer_name' argument specifies the target layer within the model's named modules.
+            
+            # Effective rank for the final linear layer of the encoder.
+            e_rank_last_linear = compute_effective_rank(
+                self.tokenizer.encoder, inputs, representation_layer_name="last_linear"
+            )
+            # Effective rank for the SimNorm layer of the encoder.
+            e_rank_sim_norm = compute_effective_rank(
+                self.tokenizer.encoder, inputs, representation_layer_name="sim_norm"
+            )
+
+            # ==================== Clear Cache Using Correct API ====================
+            if self.use_new_cache_manager:
+                self.kv_cache_manager.clear_recur_cache()
+            else:
+                self.past_kv_cache_recurrent_infer.clear()
+            self.past_token_context_recurrent_infer.clear()
+            # =============================================================================
             self.keys_values_wm_list.clear()
             torch.cuda.empty_cache()
         else:
             dormant_ratio_encoder = torch.tensor(0.)
+            avg_weight_mag_encoder = torch.tensor(0.)
+            avg_weight_mag_transformer = torch.tensor(0.)
+            avg_weight_mag_head = torch.tensor(0.)
+            e_rank_last_linear = torch.tensor(0.)
+            e_rank_sim_norm = torch.tensor(0.)
 
         # Calculate the L2 norm of the latent state roots
         latent_state_l2_norms = torch.norm(obs_embeddings, p=2, dim=2).mean()
@@ -1328,38 +2762,92 @@ class WorldModel(nn.Module):
 
         # Forward pass to obtain predictions for observations, rewards, and policies
         outputs = self.forward({'obs_embeddings_and_act_tokens': (obs_embeddings, act_tokens)}, start_pos=start_pos)
+        if 'transition_mask' in batch:
+            (outputs.logits_policy, outputs.logits_value,
+             outputs.logits_rewards, outputs.logits_observations) = self.learner_decision_logits(
+                obs_embeddings, batch['actions'], batch['decision_prefix'], include_transitions=True
+            )
+        elif 'decision_prefix' in batch:
+            outputs.logits_policy, outputs.logits_value = self.learner_decision_logits(
+                obs_embeddings, batch['actions'], batch['decision_prefix']
+            )
         
+        # Get intermediate tensor x from model output and detach computation graph
+        intermediate_tensor_x = outputs.output_sequence.detach()
+
+        global_step = kwargs.get('global_step', 0)
+        if global_step > 0 and global_step % 100000000000 == 0:  # TODO
+
+            with torch.no_grad():
+                # Convert logits to scalar values
+                # Note: outputs shape is (B, L, E), we need to reshape
+                batch_size, seq_len = batch['actions'].shape[0], batch['actions'].shape[1]
+
+                pred_val_logits = outputs.logits_value.view(batch_size * seq_len, -1)
+                pred_rew_logits = outputs.logits_rewards.view(batch_size * seq_len, -1)
+
+                scalar_values = inverse_scalar_transform_handle(pred_val_logits).squeeze(-1)
+                scalar_rewards = inverse_scalar_transform_handle(pred_rew_logits).squeeze(-1)
+
+                self._analyze_latent_representation(
+                    latent_states=obs_embeddings,
+                    timesteps=batch['timestep'],
+                    game_states=batch['observations'],
+                    predicted_values=scalar_values,
+                    predicted_rewards=scalar_rewards,
+                    step_counter=global_step
+                )
+
+        if self.config.use_priority:
+            # Calculate value_priority following MuZero: average absolute TD error
+            # over all valid unroll steps (not just step 0).
+            # Bug-fix: the original implementation only used logits_value[:, 0, :] (step 0),
+            # giving near-zero variance in priority across samples during early Pong training
+            # and making PER degrade to uniform sampling even when use_priority=True.
+            with torch.no_grad():
+                B, T, support_size = outputs.logits_value.shape
+
+                # Reshape to [B*T, support_size], invert the categorical transform,
+                # then reshape back to [B, T].
+                all_value_logits = outputs.logits_value.reshape(B * T, support_size)
+                all_scalar_values = inverse_scalar_transform_handle(all_value_logits)  # [B*T, 1]
+                all_scalar_values = all_scalar_values.squeeze(-1).reshape(B, T)        # [B, T]
+
+                # Target values aligned to [B, T].
+                target_scalar_values = batch['scalar_target_value'][:, :T]             # [B, T]
+
+                # Per-step absolute TD error.
+                per_step_td = F.l1_loss(all_scalar_values, target_scalar_values, reduction='none')  # [B, T]
+
+                # Average over valid (non-padding) steps; clamp denominator to avoid div/0.
+                mask = batch['mask_padding']  # [B, T], True = valid
+                value_priority = (per_step_td * mask).sum(1) / mask.sum(1).clamp_min(1)  # [B]
+        else:
+            value_priority = torch.tensor(0.)
+
         if self.obs_type == 'image':
-            # Reconstruct observations from latent state representations
-            # reconstructed_images = self.tokenizer.decode_to_obs(obs_embeddings)
+            if self.config.latent_recon_loss_weight > 0 or self.config.perceptual_loss_weight > 0:
+                # Reconstruct observations from latent state representations
+                reconstructed_images = self.tokenizer.decode_to_obs(obs_embeddings)
 
-            #  ========== for visualization ==========
-            # Uncomment the lines below for visual analysis
-            # original_images, reconstructed_images = batch['observations'], reconstructed_images
-            # target_policy = batch['target_policy']
-            # target_predict_value = inverse_scalar_transform_handle(batch['target_value'].reshape(-1, 101)).reshape(
-            #     batch['observations'].shape[0], batch['observations'].shape[1], 1)
-            # true_rewards = inverse_scalar_transform_handle(batch['rewards'].reshape(-1, 101)).reshape(
-            #     batch['observations'].shape[0], batch['observations'].shape[1], 1)
-            #  ========== for visualization ==========
-
-            # ========== Calculate reconstruction loss and perceptual loss ============
-            # latent_recon_loss = self.tokenizer.reconstruction_loss(batch['observations'].reshape(-1, 3, 64, 64), reconstructed_images) # NOTE: for stack=1
-            # perceptual_loss = self.tokenizer.perceptual_loss(batch['observations'].reshape(-1, 3, 64, 64), reconstructed_images) # NOTE: for stack=1
-            
-            latent_recon_loss = self.latent_recon_loss
-            perceptual_loss = self.perceptual_loss
+                # Calculate reconstruction loss and perceptual loss
+                target_images = batch['observations'].reshape(-1, 3, 64, 64)  # NOTE: for stack=1
+                if self.config.latent_recon_loss_weight > 0:
+                    latent_recon_loss = self.tokenizer.reconstruction_loss(target_images, reconstructed_images)
+                else:
+                    latent_recon_loss = self.latent_recon_loss
+                if self.config.perceptual_loss_weight > 0:
+                    perceptual_loss = self.tokenizer.perceptual_loss(target_images, reconstructed_images)
+                else:
+                    perceptual_loss = self.perceptual_loss
+            else:
+                # TODO:
+                latent_recon_loss = self.latent_recon_loss
+                perceptual_loss = self.perceptual_loss
 
         elif self.obs_type == 'vector':
             perceptual_loss = torch.tensor(0., device=batch['observations'].device,
                                            dtype=batch['observations'].dtype)
-
-            # Reconstruct observations from latent state representations
-            # reconstructed_images = self.tokenizer.decode_to_obs(obs_embeddings.reshape(-1, self.embed_dim))
-
-            # # Calculate reconstruction loss
-            # latent_recon_loss = self.tokenizer.reconstruction_loss(batch['observations'].reshape(-1, 25),
-            #                                                        reconstructed_images)
             latent_recon_loss = self.latent_recon_loss
 
         elif self.obs_type == 'text':
@@ -1390,62 +2878,79 @@ class WorldModel(nn.Module):
                 latent_recon_loss = self.latent_recon_loss
 
         elif self.obs_type == 'image_memory':
-            # Reconstruct observations from latent state representations
-            # reconstructed_images = self.tokenizer.decode_to_obs(obs_embeddings)
-            # original_images, reconstructed_images = batch['observations'], reconstructed_images
-
-            #  ========== for visualization ==========
-            # Uncomment the lines below for visual analysis
-            # target_policy = batch['target_policy']
-            # target_predict_value = inverse_scalar_transform_handle(batch['target_value'].reshape(-1, 101)).reshape(
-            #     batch['observations'].shape[0], batch['observations'].shape[1], 1)
-            # true_rewards = inverse_scalar_transform_handle(batch['rewards'].reshape(-1, 101)).reshape(
-            #     batch['observations'].shape[0], batch['observations'].shape[1], 1)
-            #  ========== for visualization ==========
-
-            # Calculate reconstruction loss and perceptual loss
-            # latent_recon_loss = self.tokenizer.reconstruction_loss(batch['observations'].reshape(-1, 3, 5, 5),
-            #                                                        reconstructed_images)
             latent_recon_loss = self.latent_recon_loss
             perceptual_loss = self.perceptual_loss
 
-        # ========= logging for analysis =========
-        if self.analysis_dormant_ratio:
+        # ========= Logging for analysis =========
+        if self.analysis_dormant_ratio_weight_rank:
             # Calculate dormant ratio of the world model
-            dormant_ratio_world_model = cal_dormant_ratio(self, {
+            dormant_ratio_world_model = calculate_dormant_ratio(self, {
                 'obs_embeddings_and_act_tokens': (obs_embeddings.detach(), act_tokens.detach())},
-                                                          percentage=self.dormant_threshold)
-            self.past_kv_cache_recurrent_infer.clear()
+                                                          dormant_threshold=self.dormant_threshold)
+            dormant_ratio_transformer = dormant_ratio_world_model['transformer']
+            dormant_ratio_head = dormant_ratio_world_model['head']
+
+            # ==================== Clear Cache Using Correct API ====================
+            if self.use_new_cache_manager:
+                self.kv_cache_manager.clear_recur_cache()
+            else:
+                self.past_kv_cache_recurrent_infer.clear()
+            self.past_token_context_recurrent_infer.clear()
+            # =============================================================================
             self.keys_values_wm_list.clear()
             torch.cuda.empty_cache()
         else:
-            dormant_ratio_world_model = torch.tensor(0.)
-
-        #  ========== for visualization ==========
-        # Uncomment the lines below for visualization
-        # predict_policy = outputs.logits_policy
-        # predict_policy = F.softmax(outputs.logits_policy, dim=-1)
-        # predict_value = inverse_scalar_transform_handle(outputs.logits_value.reshape(-1, 101)).reshape(batch['observations'].shape[0], batch['observations'].shape[1], 1)
-        # predict_rewards = inverse_scalar_transform_handle(outputs.logits_rewards.reshape(-1, 101)).reshape(batch['observations'].shape[0], batch['observations'].shape[1], 1)
-        # import pdb; pdb.set_trace()
-        # visualize_reward_value_img_policy(original_images, reconstructed_images, target_predict_value, true_rewards, target_policy, predict_value, predict_rewards, predict_policy, not_plot_timesteps=[], suffix='pong_H10_H4_0613')
-
-        # visualize_reward_value_img_policy(original_images, reconstructed_images, target_predict_value, true_rewards, target_policy, predict_value, predict_rewards, predict_policy, not_plot_timesteps=list(np.arange(4,60)), suffix='visual_match_memlen1-60-15/one_success_episode')
-        # visualize_reward_value_img_policy(original_images, reconstructed_images, target_predict_value, true_rewards, target_policy, predict_value, predict_rewards, predict_policy, not_plot_timesteps=list(np.arange(4,60)), suffix='visual_match_memlen1-60-15/one_fail_episode')
-        #  ========== for visualization ==========
+            dormant_ratio_transformer = torch.tensor(0.)
+            dormant_ratio_head = torch.tensor(0.)
 
         # For training stability, use target_tokenizer to compute the true next latent state representations
         with torch.no_grad():
             target_obs_embeddings = target_tokenizer.encode_to_obs_embeddings(batch['observations'])
 
-        # Compute labels for observations, rewards, and ends
-        labels_observations, labels_rewards, _ = self.compute_labels_world_model(target_obs_embeddings,
-                                                                                           batch['rewards'],
-                                                                                           batch['ends'],
-                                                                                           batch['mask_padding'])
+        open_loop_consistency_loss = target_obs_embeddings.new_tensor(0.)
+        open_loop_recurrent_loss = target_obs_embeddings.new_tensor(0.)
+        open_loop_recurrent_components = {
+            name: target_obs_embeddings.new_tensor(0.)
+            for name in ('latent', 'reward', 'value', 'policy', 'policy_ce', 'policy_entropy')
+        }
+        if self.open_loop_consistency_loss_weight > 0:
+            open_loop_consistency_loss = self.compute_open_loop_consistency_loss(
+                obs_embeddings=obs_embeddings,
+                target_obs_embeddings=target_obs_embeddings,
+                actions=batch['actions'],
+                mask_padding=batch['mask_padding'],
+            )
 
-        # Reshape the logits and labels for observations
-        logits_observations = rearrange(outputs.logits_observations[:, :-1], 'b t o -> (b t) o')
+        open_loop_kwargs = {}
+        if self.open_loop_diagnostic_freq > 0:
+            if global_step % self.open_loop_diagnostic_freq == 0:
+                self._latest_open_loop_metrics = self.compute_open_loop_latent_diagnostics(
+                    obs_embeddings=obs_embeddings.detach(),
+                    target_obs_embeddings=target_obs_embeddings.detach(),
+                    actions=batch['actions'].detach(),
+                    mask_padding=batch['mask_padding'].detach(),
+                )
+            open_loop_kwargs = {
+                key: target_obs_embeddings.new_tensor(value)
+                for key, value in self._latest_open_loop_metrics.items()
+            }
+
+        # Compute labels for observations, rewards, and ends
+        reward_mask = batch.get('transition_mask', batch['mask_padding'])
+        labels_observations, labels_rewards, _ = self.compute_labels_world_model(
+            target_obs_embeddings, batch['rewards'], batch['ends'], reward_mask
+        )
+        obs_mask = batch['mask_padding'][:, 1:]
+        obs_logits = outputs.logits_observations[:, :-1]
+        if 'transition_mask' in batch:
+            # Replay contains T actions and T+1 observations. The last image
+            # can supervise the action that led into a terminal state.
+            with torch.no_grad():
+                last_target = target_tokenizer.encode_to_obs_embeddings(batch['final_observation'])
+            labels_observations = torch.cat((labels_observations, last_target), dim=1)
+            obs_mask = reward_mask
+            obs_logits = outputs.logits_observations
+        logits_observations = rearrange(obs_logits, 'b t o -> (b t) o')
         labels_observations = labels_observations.reshape(-1, self.projection_input_dim)
 
         # Compute prediction loss for observations. Options: MSE and Group KL
@@ -1468,15 +2973,40 @@ class WorldModel(nn.Module):
             # assert not torch.isinf(loss_obs).any(), "loss_obs contains Inf values"
             # for name, param in self.tokenizer.encoder.named_parameters():
             #     print('name, param.mean(), param.std():', name, param.mean(), param.std())
+        elif self.predict_latent_loss_type == 'cos_sim':
+            # Cosine Similarity Loss
+            # print("predict_latent_loss_type == 'cos_sim'")
+            cosine_sim_loss = 1 - F.cosine_similarity(logits_observations, labels_observations, dim=-1)
+            loss_obs = cosine_sim_loss
 
         # Apply mask to loss_obs
-        mask_padding_expanded = batch['mask_padding'][:, 1:].contiguous().view(-1)
+        mask_padding_expanded = obs_mask.reshape(-1)
         loss_obs = (loss_obs * mask_padding_expanded)
 
-        # Compute labels for policy and value
-        labels_policy, labels_value = self.compute_labels_world_model_value_policy(batch['target_value'],
-                                                                                   batch['target_policy'],
-                                                                                   batch['mask_padding'])
+        # ==================== [NEW] Fix3: Load re-smooth options from config ====================
+        use_target_policy_resmooth = getattr(self.config, 'use_target_policy_resmooth', False)
+        target_policy_resmooth_eps = getattr(self.config, 'target_policy_resmooth_eps', 0.05)
+        # ======================================================================================
+
+        # Compute labels for policy and value (with optional re-smoothing)
+        labels_policy, labels_value = self.compute_labels_world_model_value_policy(
+            batch['target_value'],
+            batch['target_policy'],
+            batch['mask_padding'],
+            use_target_policy_resmooth=use_target_policy_resmooth,
+            target_policy_resmooth_eps=target_policy_resmooth_eps
+        )
+
+        if self.open_loop_recurrent_loss_weight > 0:
+            open_loop_recurrent_loss, open_loop_recurrent_components = self.compute_open_loop_recurrent_loss(
+                obs_embeddings=obs_embeddings,
+                target_obs_embeddings=target_obs_embeddings,
+                actions=batch['actions'],
+                mask_padding=batch['mask_padding'],
+                labels_rewards=labels_rewards,
+                labels_policy=labels_policy,
+                labels_value=labels_value,
+            )
 
         # Compute losses for rewards, policy, and value
         loss_rewards = self.compute_cross_entropy_loss(outputs, labels_rewards, batch, element='rewards')
@@ -1497,14 +3027,23 @@ class WorldModel(nn.Module):
 
         loss_value = self.compute_cross_entropy_loss(outputs, labels_value, batch, element='value')
 
-        # ==== TODO: calculate the new priorities for each transition. ====
-        # value_priority = L1Loss(reduction='none')(labels_value.squeeze(-1), outputs['logits_value'][:, 0])
-        # value_priority = value_priority.data.cpu().numpy() + 1e-6
-
         # Compute timesteps
         timesteps = torch.arange(batch['actions'].shape[1], device=batch['actions'].device)
         # Compute discount coefficients for each timestep
         discounts = self.gamma ** timesteps
+        full_mask_count = batch['mask_padding'].sum()
+        if full_mask_count == 0:
+            raise ValueError("mask_padding is all zeros; cannot compute UniZero loss")
+        obs_mask_count = obs_mask.sum().clamp_min(1)
+        reward_mask_count = reward_mask.sum().clamp_min(1)
+        obs_steps = obs_mask.shape[1]
+        obs_discounts = discounts[-obs_steps:]
+
+        def _safe_masked_mean(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+            selected_values = values[mask]
+            if selected_values.numel() == 0:
+                return values.new_tensor(0.)
+            return selected_values.mean()
 
         # Group losses into first step, middle step, and last step
         first_step_losses = {}
@@ -1517,9 +3056,11 @@ class WorldModel(nn.Module):
                 [loss_obs, loss_rewards, loss_value, loss_policy, orig_policy_loss, policy_entropy]
         ):
             if loss_name == 'loss_obs':
-                seq_len = batch['actions'].shape[1] - 1
-                # Get the corresponding mask_padding
-                mask_padding = batch['mask_padding'][:, 1:seq_len]
+                seq_len = obs_steps
+                mask_padding = obs_mask
+            elif loss_name == 'loss_rewards':
+                seq_len = reward_mask.shape[1]
+                mask_padding = reward_mask
             else:
                 seq_len = batch['actions'].shape[1]
                 # Get the corresponding mask_padding
@@ -1530,32 +3071,59 @@ class WorldModel(nn.Module):
 
             # First step loss
             first_step_mask = mask_padding[:, 0]
-            first_step_losses[loss_name] = loss_tmp[:, 0][first_step_mask].mean()
+            first_step_losses[loss_name] = _safe_masked_mean(loss_tmp[:, 0], first_step_mask)
 
             # Middle step loss
             middle_timestep = seq_len // 2
             middle_step_mask = mask_padding[:, middle_timestep]
-            middle_step_losses[loss_name] = loss_tmp[:, middle_timestep][middle_step_mask].mean()
+            middle_step_losses[loss_name] = _safe_masked_mean(loss_tmp[:, middle_timestep], middle_step_mask)
 
             # Last step loss
             last_step_mask = mask_padding[:, -1]
-            last_step_losses[loss_name] = loss_tmp[:, -1][last_step_mask].mean()
+            last_step_losses[loss_name] = _safe_masked_mean(loss_tmp[:, -1], last_step_mask)
 
         # Discount reconstruction loss and perceptual loss
         discounted_latent_recon_loss = latent_recon_loss
         discounted_perceptual_loss = perceptual_loss
         # Calculate overall discounted loss
-        discounted_loss_obs = (loss_obs.view(-1, batch['actions'].shape[1] - 1) * discounts[1:]).sum()/ batch['mask_padding'][:,1:].sum()
-        discounted_loss_rewards = (loss_rewards.view(-1, batch['actions'].shape[1]) * discounts).sum()/ batch['mask_padding'].sum()
-        discounted_loss_value = (loss_value.view(-1, batch['actions'].shape[1]) * discounts).sum()/ batch['mask_padding'].sum()
-        discounted_loss_policy = (loss_policy.view(-1, batch['actions'].shape[1]) * discounts).sum()/ batch['mask_padding'].sum()
-        discounted_orig_policy_loss = (orig_policy_loss.view(-1, batch['actions'].shape[1]) * discounts).sum()/ batch['mask_padding'].sum()
-        discounted_policy_entropy = (policy_entropy.view(-1, batch['actions'].shape[1]) * discounts).sum()/ batch['mask_padding'].sum()
+        discounted_loss_obs = (loss_obs.view(-1, obs_steps) * obs_discounts).sum() / obs_mask_count
+        discounted_loss_rewards = (loss_rewards.view_as(reward_mask) * discounts).sum() / reward_mask_count
+        discounted_loss_value = (loss_value.view(-1, batch['actions'].shape[1]) * discounts).sum()/ full_mask_count
+        discounted_loss_policy = (loss_policy.view(-1, batch['actions'].shape[1]) * discounts).sum()/ full_mask_count
+        discounted_orig_policy_loss = (orig_policy_loss.view(-1, batch['actions'].shape[1]) * discounts).sum()/ full_mask_count
+        discounted_policy_entropy = (policy_entropy.view(-1, batch['actions'].shape[1]) * discounts).sum()/ full_mask_count
+
+        # ==================== Per-sample losses for PER importance-sampling weights ====================
+        # The ``discounted_*`` losses above are batch-level scalars, so multiplying them by per-sample
+        # IS weights in the policy collapses to ``loss * mean(weights)`` and the weights have no effect.
+        # These [B] counterparts let the policy apply the weights per sample. Each sample's loss is the
+        # discounted sum over its unmasked timesteps, normalized by its own valid-step count.
+        per_sample_kwargs = {}
+        if not self.continuous_action_space:
+            num_steps = batch['actions'].shape[1]
+            mask_float = batch['mask_padding'].float()
+            per_sample_valid_count = mask_float.sum(dim=1).clamp_min(1)
+            per_sample_obs_valid_count = obs_mask.sum(dim=1).clamp_min(1)
+            per_sample_kwargs = dict(
+                per_sample_loss_obs=(loss_obs.view(-1, obs_steps) * obs_discounts).sum(dim=1) / per_sample_obs_valid_count,
+                per_sample_loss_rewards=(loss_rewards.view(-1, num_steps) * discounts).sum(dim=1) / reward_mask.sum(dim=1).clamp_min(1),
+                per_sample_loss_value=(loss_value.view(-1, num_steps) * discounts).sum(dim=1) / per_sample_valid_count,
+                per_sample_loss_policy=(loss_policy.view(-1, num_steps) * discounts).sum(dim=1) / per_sample_valid_count,
+                per_sample_loss_orig_policy=(orig_policy_loss.view(-1, num_steps) * discounts).sum(dim=1) / per_sample_valid_count,
+                per_sample_loss_policy_entropy=(policy_entropy.view(-1, num_steps) * discounts).sum(dim=1) / per_sample_valid_count,
+            )
+        # =================================================================================================
+
+        # Add encoder output to return dictionary for external training loop access
+        # Using .detach() because this tensor is only used for subsequent clip operations and should not affect gradient computation
+        detached_obs_embeddings = obs_embeddings.detach()
 
         if self.continuous_action_space:
             return LossWithIntermediateLosses(
                 latent_recon_loss_weight=self.latent_recon_loss_weight,
                 perceptual_loss_weight=self.perceptual_loss_weight,
+                open_loop_consistency_loss_weight=self.open_loop_consistency_loss_weight,
+                open_loop_recurrent_loss_weight=self.open_loop_recurrent_loss_weight,
                 continuous_action_space=True,
                 loss_obs=discounted_loss_obs,
                 loss_rewards=discounted_loss_rewards,
@@ -1563,22 +3131,46 @@ class WorldModel(nn.Module):
                 loss_policy=discounted_loss_policy,
                 latent_recon_loss=discounted_latent_recon_loss,
                 perceptual_loss=discounted_perceptual_loss,
+                open_loop_consistency_loss=open_loop_consistency_loss,
+                open_loop_recurrent_loss=open_loop_recurrent_loss,
+                open_loop_recurrent_latent_loss=open_loop_recurrent_components['latent'],
+                open_loop_recurrent_reward_loss=open_loop_recurrent_components['reward'],
+                open_loop_recurrent_value_loss=open_loop_recurrent_components['value'],
+                open_loop_recurrent_policy_loss=open_loop_recurrent_components['policy'],
+                open_loop_recurrent_policy_ce=open_loop_recurrent_components['policy_ce'],
+                open_loop_recurrent_policy_entropy=open_loop_recurrent_components['policy_entropy'],
                 orig_policy_loss=discounted_orig_policy_loss,
                 policy_entropy=discounted_policy_entropy,
                 first_step_losses=first_step_losses,
                 middle_step_losses=middle_step_losses,
                 last_step_losses=last_step_losses,
                 dormant_ratio_encoder=dormant_ratio_encoder,
-                dormant_ratio_world_model=dormant_ratio_world_model,
+                dormant_ratio_transformer=dormant_ratio_transformer,
+                dormant_ratio_head=dormant_ratio_head,
+                avg_weight_mag_encoder = avg_weight_mag_encoder,
+                avg_weight_mag_transformer = avg_weight_mag_transformer,
+                avg_weight_mag_head = avg_weight_mag_head,
+                e_rank_last_linear = e_rank_last_linear,
+                e_rank_sim_norm = e_rank_sim_norm,
                 latent_state_l2_norms=latent_state_l2_norms,
                 policy_mu=mu,
                 policy_sigma=sigma,
                 target_sampled_actions=target_sampled_actions,
+                
+                value_priority=value_priority,
+                intermediate_tensor_x=intermediate_tensor_x,
+                obs_embeddings=detached_obs_embeddings,
+                logits_value=outputs.logits_value.detach(), 
+                logits_reward=outputs.logits_rewards.detach(),
+                logits_policy=outputs.logits_policy.detach(),
+                **open_loop_kwargs,
             )
         else:
             return LossWithIntermediateLosses(
                 latent_recon_loss_weight=self.latent_recon_loss_weight,
                 perceptual_loss_weight=self.perceptual_loss_weight,
+                open_loop_consistency_loss_weight=self.open_loop_consistency_loss_weight,
+                open_loop_recurrent_loss_weight=self.open_loop_recurrent_loss_weight,
                 continuous_action_space=False,
                 loss_obs=discounted_loss_obs,
                 loss_rewards=discounted_loss_rewards,
@@ -1586,14 +3178,36 @@ class WorldModel(nn.Module):
                 loss_policy=discounted_loss_policy,
                 latent_recon_loss=discounted_latent_recon_loss,
                 perceptual_loss=discounted_perceptual_loss,
+                open_loop_consistency_loss=open_loop_consistency_loss,
+                open_loop_recurrent_loss=open_loop_recurrent_loss,
+                open_loop_recurrent_latent_loss=open_loop_recurrent_components['latent'],
+                open_loop_recurrent_reward_loss=open_loop_recurrent_components['reward'],
+                open_loop_recurrent_value_loss=open_loop_recurrent_components['value'],
+                open_loop_recurrent_policy_loss=open_loop_recurrent_components['policy'],
+                open_loop_recurrent_policy_ce=open_loop_recurrent_components['policy_ce'],
+                open_loop_recurrent_policy_entropy=open_loop_recurrent_components['policy_entropy'],
                 orig_policy_loss=discounted_orig_policy_loss,
                 policy_entropy=discounted_policy_entropy,
                 first_step_losses=first_step_losses,
                 middle_step_losses=middle_step_losses,
                 last_step_losses=last_step_losses,
                 dormant_ratio_encoder=dormant_ratio_encoder,
-                dormant_ratio_world_model=dormant_ratio_world_model,
+                dormant_ratio_transformer=dormant_ratio_transformer,
+                dormant_ratio_head=dormant_ratio_head,
+                avg_weight_mag_encoder = avg_weight_mag_encoder,
+                avg_weight_mag_transformer = avg_weight_mag_transformer,
+                avg_weight_mag_head = avg_weight_mag_head,
+                e_rank_last_linear = e_rank_last_linear,
+                e_rank_sim_norm = e_rank_sim_norm,
                 latent_state_l2_norms=latent_state_l2_norms,
+                value_priority=value_priority,
+                intermediate_tensor_x=intermediate_tensor_x,
+                obs_embeddings=detached_obs_embeddings,
+                logits_value=outputs.logits_value.detach(),
+                logits_reward=outputs.logits_rewards.detach(),
+                logits_policy=outputs.logits_policy.detach(),
+                **per_sample_kwargs,
+                **open_loop_kwargs,
             )
 
     
@@ -1659,7 +3273,7 @@ class WorldModel(nn.Module):
 
         return policy_loss, policy_entropy_loss, target_policy_entropy, target_sampled_actions, mu, sigma
 
-    def _calculate_policy_loss_cont(self, outputs, batch: dict) -> Tuple[torch.Tensor, torch.Tensor, float, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _calculate_policy_loss_cont(self, outputs, batch: dict, task_id=None) -> Tuple[torch.Tensor, torch.Tensor, float, torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Calculate the policy loss for continuous actions.
 
@@ -1674,9 +3288,12 @@ class WorldModel(nn.Module):
             - mu (:obj:`torch.Tensor`): The mean of the normal distribution.
             - sigma (:obj:`torch.Tensor`): The standard deviation of the normal distribution.
         """
-        batch_size, num_unroll_steps, action_space_size = outputs.logits_policy.shape[
+        if  task_id is None:
+            batch_size, num_unroll_steps, action_space_size = outputs.logits_policy.shape[
             0], self.config.num_unroll_steps, self.config.action_space_size
-
+        else:
+            batch_size, num_unroll_steps, action_space_size = outputs.logits_policy.shape[
+                0], self.config.num_unroll_steps, self.config.action_space_size_list[task_id]
         policy_logits_all = outputs.logits_policy
         mask_batch = batch['mask_padding']
         child_sampled_actions_batch = batch['child_sampled_actions']
@@ -1718,6 +3335,8 @@ class WorldModel(nn.Module):
 
         # KL as projector
         target_log_prob_sampled_actions = torch.log(target_normalized_visit_count + 1e-6)
+
+        # KL as projector
         policy_loss = -torch.sum(
             torch.exp(target_log_prob_sampled_actions.detach()) * log_prob_sampled_actions, 1
         ) * mask_batch
@@ -1738,9 +3357,15 @@ class WorldModel(nn.Module):
 
         logits = getattr(outputs, f'logits_{element}')
 
+        # ==================== TODO: Temperature Scaling for Policy ====================
+        if element == 'policy' and self.use_policy_loss_temperature and self.policy_loss_temperature != 1.0:
+            # Apply temperature scaling to soften the distribution
+            logits = logits / self.policy_loss_temperature
+        # ===================================================================================
+
         if torch.isnan(logits).any():
             raise ValueError(f"NaN detected in outputs for batch {batch} and element '{element}'")
-        
+
         if torch.isnan(labels).any():
             raise ValueError(f"NaN detected in labels_value for batch {batch} and element '{element}'")
 
@@ -1749,7 +3374,8 @@ class WorldModel(nn.Module):
         labels = labels.reshape(-1, labels.shape[-1])  # Assume labels initially have shape [batch, time, dim]
 
         # Reshape your mask. True indicates valid data.
-        mask_padding = rearrange(batch['mask_padding'], 'b t -> (b t)')
+        mask = batch.get('transition_mask', batch['mask_padding']) if element == 'rewards' else batch['mask_padding']
+        mask_padding = rearrange(mask, 'b t -> (b t)')
 
         # Compute cross-entropy loss
         loss = -(torch.log_softmax(logits, dim=1) * labels).sum(1)
@@ -1767,6 +3393,7 @@ class WorldModel(nn.Module):
 
         return loss
 
+    #@profile
     def compute_policy_entropy_loss(self, logits, mask):
         # Compute entropy of the policy
         probs = torch.softmax(logits, dim=1)
@@ -1776,6 +3403,7 @@ class WorldModel(nn.Module):
         entropy_loss = (entropy * mask)
         return entropy_loss
 
+    #@profile
     def compute_labels_world_model(self, obs_embeddings: torch.Tensor, rewards: torch.Tensor, ends: torch.Tensor,
                                    mask_padding: torch.BoolTensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # assert torch.all(ends.sum(dim=1) <= 1)  # Each sequence sample should have at most one 'done' flag
@@ -1795,10 +3423,22 @@ class WorldModel(nn.Module):
         return labels_observations, labels_rewards.view(-1, self.support_size), None
 
 
+    #@profile
     def compute_labels_world_model_value_policy(self, target_value: torch.Tensor, target_policy: torch.Tensor,
-                                                mask_padding: torch.BoolTensor) -> Tuple[torch.Tensor, torch.Tensor]:
+                                                mask_padding: torch.BoolTensor,
+                                                use_target_policy_resmooth: bool = False,
+                                                target_policy_resmooth_eps: float = 0.05) -> Tuple[torch.Tensor, torch.Tensor]:
         """ Compute labels for value and policy predictions. """
         mask_fill = torch.logical_not(mask_padding)
+
+        # ==================== [NEW] Fix3: Re-smooth Target Policy ====================
+        # Re-smooth target_policy to prevent extreme distributions in buffer
+        if use_target_policy_resmooth and target_policy_resmooth_eps > 0:
+            num_actions = target_policy.shape[-1]
+            uniform_dist = torch.ones_like(target_policy) / num_actions
+            target_policy = (1 - target_policy_resmooth_eps) * target_policy + \
+                           target_policy_resmooth_eps * uniform_dist
+        # =============================================================================
 
         # Fill the masked areas of policy
         mask_fill_policy = mask_fill.unsqueeze(-1).expand_as(target_policy)
@@ -1817,11 +3457,30 @@ class WorldModel(nn.Module):
         """
         Clears the caches of the world model.
         """
-        for kv_cache_dict_env in self.past_kv_cache_init_infer_envs:
-            kv_cache_dict_env.clear()
-        self.past_kv_cache_recurrent_infer.clear()
-        self.keys_values_wm_list.clear()
-        print(f'Cleared {self.__class__.__name__} past_kv_cache.')
+        self.current_infer_env_ids = None
+        for token_contexts in self.past_token_context_init_infer_envs:
+            token_contexts.clear()
+        self.past_token_context_recurrent_infer.clear()
+        self.keys_values_wm_token_context_list.clear()
+        if hasattr(self, '_reanalysis_seeded_root_keys'):
+            self._reanalysis_seeded_root_keys.clear()
+        if self.use_new_cache_manager:
+            # Use new KV cache manager's clear method
+            self.kv_cache_manager.clear_all()
+            logging.debug(f'Cleared {self.__class__.__name__} KV caches (NEW system).')
+
+            # Optionally print stats before clearing
+            if hasattr(self.kv_cache_manager, 'get_stats_summary'):
+                stats = self.kv_cache_manager.get_stats_summary()
+                if stats.get('stats_enabled'):
+                    logging.debug(f'Cache stats before clear: {stats}')
+        else:
+            # Use old cache clearing logic
+            for kv_cache_dict_env in self.past_kv_cache_init_infer_envs:
+                kv_cache_dict_env.clear()
+            self.past_kv_cache_recurrent_infer.clear()
+            self.keys_values_wm_list.clear()
+            logging.debug(f'Cleared {self.__class__.__name__} past_kv_cache (OLD system).')
 
     def __repr__(self) -> str:
         return "transformer-based latent world_model of UniZero"

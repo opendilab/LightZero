@@ -67,3 +67,52 @@ def test_alphazero_ptree_get_next_actions_batch(monkeypatch):
 @pytest.mark.unittest
 def test_sampled_alphazero_ptree_get_next_actions_batch(monkeypatch):
     _check_batch_wrapper(SampledAlphaZeroMCTS, monkeypatch)
+
+
+@pytest.mark.unittest
+@pytest.mark.parametrize('config_module', [
+    'zoo.board_games.connect4.config.connect4_alphazero_sp_mode_config',
+    'zoo.board_games.gomoku.config.gomoku_alphazero_bot_mode_config',
+])
+def test_python_search_in_alphazero_policy(config_module):
+    from copy import deepcopy
+    from importlib import import_module
+
+    import numpy as np
+    from ding.config import compile_config
+    from ding.policy import create_policy
+    from ding.utils import ENV_REGISTRY
+
+    preset = import_module(config_module)
+    config, create_config = deepcopy(preset.main_config), deepcopy(preset.create_config)
+    config.env.update(collector_env_num=2, evaluator_env_num=2, alphazero_mcts_ctree=False)
+    config.policy.update(collector_env_num=2, evaluator_env_num=2, cuda=False, device='cpu', mcts_ctree=False)
+    config.policy.mcts.num_simulations = 2
+    config = compile_config(config, auto=True, create_cfg=create_config, save_cfg=False)
+    config.policy.full_cfg = config
+    config.policy.create_cfg = create_config
+    policy = create_policy(config.policy, enable_field=['collect', 'eval'])
+    env_class = ENV_REGISTRY.get(config.env.type)
+    envs = [env_class(config.env) for _ in range(2)]
+    try:
+        obs = {env_id: env.reset() for env_id, env in zip((5, 2), envs)}
+        for mode in (policy.collect_mode, policy.eval_mode):
+            outputs = mode.forward(obs)
+            assert list(outputs) == [5, 2]
+            for output, env in zip(outputs.values(), envs):
+                assert output['action'] in env.legal_actions
+                assert len(output['probs']) == env.action_space.n
+                np.testing.assert_allclose(np.sum(output['probs']), 1)
+    finally:
+        for env in envs:
+            env.close()
+
+
+@pytest.mark.unittest
+@pytest.mark.parametrize('mcts_type', [AlphaZeroMCTS, SampledAlphaZeroMCTS])
+def test_python_batch_rejects_mismatched_environment_count(mcts_type):
+    env = DummyEnv('unchanged')
+    search = mcts_type(_make_cfg(), env)
+    with pytest.raises(ValueError, match='one simulation environment'):
+        search.get_next_actions_batch([EasyDict()], lambda _: None, env_list=[])
+    assert search.simulate_env is env

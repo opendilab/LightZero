@@ -26,8 +26,10 @@ jobs:
       - name: Get the Numbers
         run: |
           cloc .
-          echo "CODE_LINES=$(./cloc.sh --loc)" >> $GITHUB_ENV
-          echo "COMMENT_LINES=$(./cloc.sh --percentage)%" >> $GITHUB_ENV
+          code_lines=$(./tools/cloc.sh --loc)
+          comment_percentage=$(./tools/cloc.sh --percentage)
+          echo "CODE_LINES=$code_lines" >> "$GITHUB_ENV"
+          echo "COMMENT_LINES=$comment_percentage%" >> "$GITHUB_ENV"
       - name: Create Lines-of-Code-Badge
         uses: schneegans/dynamic-badges-action@v1.0.0
         with:

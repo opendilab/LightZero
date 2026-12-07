@@ -279,16 +279,17 @@ class MCTS(object):
         """
         if env_list is None:
             env_list = [self.simulate_env for _ in state_config_for_simulate_env_reset_list]
-        assert len(state_config_for_simulate_env_reset_list) == len(env_list)
+        if len(state_config_for_simulate_env_reset_list) != len(env_list):
+            raise ValueError('Each state configuration requires one simulation environment.')
+
+        def policy_forward_fn(env):
+            return policy_forward_fn_batch([env])[0]
 
         results = []
         original_simulate_env = self.simulate_env
         try:
             for state_config, simulate_env in zip(state_config_for_simulate_env_reset_list, env_list):
                 self.simulate_env = simulate_env
-
-                def policy_forward_fn(env):
-                    return policy_forward_fn_batch([env])[0]
 
                 results.append(
                     self.get_next_action(

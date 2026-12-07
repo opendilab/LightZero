@@ -3,7 +3,7 @@
 # LightZero
 
 <div align="center">
-    <img width="1000px" height="auto" src="https://github.com/opendilab/LightZero/blob/main/LightZero.png"></a>
+    <img width="1000" src="docs/source/_static/LightZero.png" alt="LightZero">
 </div>
 
 ---
@@ -25,20 +25,21 @@
 [![GitHub issues](https://img.shields.io/github/issues/opendilab/LightZero)](https://github.com/opendilab/LightZero/issues)
 [![GitHub pulls](https://img.shields.io/github/issues-pr/opendilab/LightZero)](https://github.com/opendilab/LightZero/pulls)
 [![Contributors](https://img.shields.io/github/contributors/opendilab/LightZero)](https://github.com/opendilab/LightZero/graphs/contributors)
-[![GitHub license](https://img.shields.io/github/license/opendilab/LightZero)](https://github.com/opendilab/LightZero/blob/master/LICENSE)
+[![GitHub license](https://img.shields.io/github/license/opendilab/LightZero)](LICENSE)
 
-最近更新于 2025.11.19 LightZero-v0.2.0
+最近更新于 2026-12-03 · LightZero v0.3.0
 
 > LightZero 是一个轻量、高效、易懂的 MCTS+RL 开源算法库。
-> 有关 LightZero 的任何疑问，您都可以咨询基于 RAG 技术的问答助手：[ZeroPal](https://huggingface.co/spaces/OpenDILabCommunity/ZeroPal)。
 
 
-[English](https://github.com/opendilab/LightZero/blob/main/README.md) | 简体中文 | [文档](https://opendilab.github.io/LightZero) | [LightZero 论文](https://arxiv.org/abs/2310.08348) | [UniZero 论文](https://openreview.net/forum?id=Gl6dF9soQo) | [ReZero 论文](https://openreview.net/forum?id=F9Y7j3AJTu) | [🔥ScaleZero 论文](https://arxiv.org/abs/2509.07945)
+[English](README.md) | 简体中文 | [文档](https://opendilab.github.io/LightZero) | [环境与示例](zoo/README.md) | [LightZero 论文](https://arxiv.org/abs/2310.08348) | [UniZero 论文](https://openreview.net/forum?id=Gl6dF9soQo) | [ReZero 论文](https://openreview.net/forum?id=F9Y7j3AJTu) | [🔥ScaleZero 论文](https://arxiv.org/abs/2509.07945)
 
 ## 研究日志
-- [2025.09] 🔥 ScaleZero 论文已发布在 arXiv: [One Model for All Tasks: Leveraging Efficient World Models in Multi-Task Planning](https://arxiv.org/abs/2509.07945).
+
+- [2026.12] 修复了影响 UniZero Atari 长期训练性能的已知问题，并新增 MCTS 树内并行搜索。
+- [2026.02] 🔥 ScaleZero 论文已被 ICLR 2026 接收: [One Model for All Tasks: Leveraging Efficient World Models in Multi-Task Planning](https://arxiv.org/abs/2509.07945).
 - [2025.08] [ReZero 论文](https://openreview.net/forum?id=F9Y7j3AJTu)已被 CoRL 2025 RemembeRL workshop 接收。
-- [2025.06] [UniZero 论文](https://openreview.net/forum?id=Gl6dF9soQo)已被 Transactions on Machine Learning Research 接收。
+- [2025.06] [UniZero 论文](https://openreview.net/forum?id=Gl6dF9soQo)已被 Transactions on Machine Learning Research 2025 接收。
 - [2023.09] [LightZero 论文](https://proceedings.neurips.cc/paper_files/paper/2023/hash/765043fe026f7d704c96cec027f13843-Abstract-Datasets_and_Benchmarks.html)已被 NeurIPS 2023 Datasets and Benchmarks Track 接收为 Spotlight Presentation。
 - [2023.04] LightZero v0.0.1 正式发布。
 
@@ -213,6 +214,13 @@ cd LightZero
 python3 -u zoo/atari/config/atari_muzero_segment_config.py
 ```
 
+使用如下代码在 [Pong](https://gymnasium.farama.org/environments/atari/pong/) 环境上训练实验性的 Ray 异步 MuZero 智能体：
+
+```bash
+cd LightZero
+python3 -u zoo/atari/config/atari_muzero_segment_async_config.py
+```
+
 使用如下代码在 [TicTacToe](https://en.wikipedia.org/wiki/Tic-tac-toe) 环境上快速训练一个 MuZero 智能体：
 
 ```bash
@@ -224,8 +232,12 @@ python3 -u zoo/board_games/tictactoe/config/tictactoe_muzero_bot_mode_config.py
 
 ```bash
 cd LightZero
-python3 -u zoo/atari/config/atari_unizero_segment_config.py
+python3 -m zoo.atari.config.atari_unizero_segment_config --env ALE/Pong-v5
 ```
+
+### 实验性 MuZero 异步训练
+
+Atari MuZero segment 的异步 pipeline 目前基于 Ray 调度实现：collector actor 和 evaluator actor 异步运行，learner 与 replay buffer 仍保留在 driver 进程中，因此 MuZero 更新逻辑保持不变。在 Pong 上同一约 6.2 小时 wall-clock 窗口的对照实验中（2026-07-02，2 个 collector actor）：sync baseline 采集 499.8k envsteps（约 22.4 envsteps/s），async 采集 809.5k envsteps（约 36.3 envsteps/s），端到端吞吐约提升 1.6x，replay ratio 基本可比；窗口末端两者 eval reward_mean 大致处于同一水平。该结果仍属于初步观察，并依赖具体硬件环境。
 
 ## 📚 文档
 

@@ -30,6 +30,8 @@ class EfficientZeroPolicy(MuZeroPolicy):
     # The default_config for EfficientZero policy.
     config = dict(
         model=dict(
+            # (bool) Apply min-max normalization to latent states; matches the model constructor default.
+            state_norm=False,
             # (str) The model type. For 1-dimensional vector obs, we use mlp model. For 3-dimensional image obs, we use conv model.
             model_type='conv',  # options={'mlp', 'conv'}
             # (bool) If True, the action space of the environment is continuous, otherwise discrete.
@@ -592,7 +594,7 @@ class EfficientZeroPolicy(MuZeroPolicy):
             )
             policy_logits = policy_logits.detach().cpu().numpy().tolist()
 
-            legal_actions = [[i for i, x in enumerate(action_mask[j]) if x == 1] for j in range(active_collect_env_num)]
+            legal_actions = [np.nonzero(action_mask[j])[0].tolist() for j in range(active_collect_env_num)]
 
             if not self._cfg.collect_with_pure_policy:
                 # collect with MCTS guided with policy.
@@ -711,7 +713,7 @@ class EfficientZeroPolicy(MuZeroPolicy):
                 )
                 policy_logits = policy_logits.detach().cpu().numpy().tolist()  # list shape（B, A）
 
-            legal_actions = [[i for i, x in enumerate(action_mask[j]) if x == 1] for j in range(active_eval_env_num)]
+            legal_actions = [np.nonzero(action_mask[j])[0].tolist() for j in range(active_eval_env_num)]
             if self._cfg.mcts_ctree:
                 # cpp mcts_tree
                 roots = MCTSCtree.roots(active_eval_env_num, legal_actions)

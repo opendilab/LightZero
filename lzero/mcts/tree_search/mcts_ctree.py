@@ -1,5 +1,5 @@
 import copy
-from typing import TYPE_CHECKING, List, Any, Union
+from typing import TYPE_CHECKING, List, Any, Union, Optional
 
 import numpy as np
 import torch
@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from lzero.mcts.ctree.ctree_muzero import mz_tree as mz_ctree
     from lzero.mcts.ctree.ctree_gumbel_muzero import gmz_tree as gmz_ctree
 
+from line_profiler import line_profiler
 
 class UniZeroMCTSCtree(object):
     """
@@ -37,6 +38,10 @@ class UniZeroMCTSCtree(object):
         # (float) The maximum change in value allowed during the backup step of the search tree update.
         value_delta_max=0.01,
         env_type='not_board_games',
+        # Keep collection tie-breaking stochastic; policy eval overrides this to True.
+        deterministic=False,
+        mcts_sibling_batch_size=1,
+        mcts_leaf_batch_size=1,
     )
 
     @classmethod
@@ -55,6 +60,14 @@ class UniZeroMCTSCtree(object):
         default_config = self.default_config()
         default_config.update(cfg)
         self._cfg = default_config
+        for option in ('mcts_sibling_batch_size', 'mcts_leaf_batch_size'):
+            width = self._cfg[option]
+            if isinstance(width, bool) or not isinstance(width, int) or width < 1:
+                raise ValueError(f'{option} must be a positive integer')
+        self._batch_leaves = self._cfg.mcts_leaf_batch_size > 1
+        self._prefetch_siblings = self._cfg.mcts_sibling_batch_size > 1
+        if self._batch_leaves and self._prefetch_siblings:
+            raise ValueError('Choose either mcts_leaf_batch_size or mcts_sibling_batch_size above 1')
         self.value_support = DiscreteSupport(*self._cfg.model.value_support_range, self._cfg.device)
         self.reward_support = DiscreteSupport(*self._cfg.model.reward_support_range, self._cfg.device)
         self.value_inverse_scalar_transform_handle = InverseScalarTransform(self.value_support, self._cfg.model.categorical_distribution)
@@ -72,14 +85,13 @@ class UniZeroMCTSCtree(object):
         from lzero.mcts.ctree.ctree_muzero import mz_tree as ctree
         return ctree.Roots(active_collect_env_num, legal_actions)
 
-    # @profile
     def search(
             self, roots: Any, model: torch.nn.Module, latent_state_roots: List[Any], to_play_batch: Union[int,
-            List[Any]], timestep: Union[int, List[Any]]
+            List[Any]], timestep: Union[int, List[Any]] = None, task_id: Optional[int] = None
     ) -> dict:
         """
         Overview:
-            Perform Monte Carlo Tree Search (MCTS) for a batch of root nodes in parallel. 
+            Perform Monte Carlo Tree Search (MCTS) for a batch of root nodes in parallel.
             This method utilizes the C++ implementation of the tree search for efficiency.
 
         Arguments:
@@ -88,12 +100,39 @@ class UniZeroMCTSCtree(object):
             - latent_state_roots (:obj:`List[Any]`): The hidden states of the root nodes.
             - to_play_batch (:obj:`Union[int, List[Any]]`): The list of players in self-play mode.
             - timestep (:obj:`Union[int, List[Any]]`): The step index of the environment in one episode.
+            - task_id (:obj:`Optional[int]`): The global task ID for the current environments.
         """
         with torch.no_grad():
             model.eval()
 
             # preparation some constant
             batch_size = roots.num
+            node_cache = bool(getattr(getattr(model, 'world_model', None), 'mcts_cache_by_node', False))
+            if node_cache:
+                model.world_model.begin_mcts_search()
+
+            if self._prefetch_siblings or self._batch_leaves:
+                if task_id is not None:
+                    raise ValueError('Batched edge inference requires single-task UniZero')
+                if self._batch_leaves and any(player != -1 for player in to_play_batch):
+                    raise ValueError('Batched leaf search requires single-player UniZero')
+                from lzero.mcts.tree_search.unizero_batched_search import BatchedUniZeroSearch
+
+                inference = BatchedUniZeroSearch(
+                    model.world_model, latent_state_roots, self.reward_inverse_scalar_transform_handle,
+                    self.value_inverse_scalar_transform_handle
+                )
+                if self._batch_leaves:
+                    children, self.last_search_depth_mean = inference.search_leaves(roots, self._cfg)
+                else:
+                    children, self.last_search_depth_mean = inference.search_siblings(roots, self._cfg, to_play_batch)
+                self.last_search_batch_stats = dict(
+                    visits=roots.num * self._cfg.num_simulations, prefetch_hits=inference.prefetch_hits,
+                    inference_batches=inference.batches, edges_evaluated=inference.edges_evaluated,
+                    selection_rounds=inference.selection_rounds,
+                    **{f'inference_batches_of_{size}': count for size, count in inference.inference_batch_sizes.items()},
+                )
+                return children
 
             # Store the latent state of each possible action at the MCTS root for each environment.
             first_action_latent_map = {env_id: {} for env_id in range(batch_size)} # {env_id: {action: latent_state}} 
@@ -107,6 +146,8 @@ class UniZeroMCTSCtree(object):
             min_max_stats_lst.set_delta(self._cfg.value_delta_max)
 
             state_action_history = []
+            search_depth_sums = np.zeros(batch_size, dtype=np.float64)
+            search_depth_counts = np.zeros(batch_size, dtype=np.int64)
             for simulation_index in range(self._cfg.num_simulations):
                 # In each simulation, we expanded a new node, so in one search, we have ``num_simulations`` num of nodes at most.
                 latent_states = []
@@ -125,12 +166,12 @@ class UniZeroMCTSCtree(object):
                 if self._cfg.env_type == 'not_board_games':
                     latent_state_index_in_search_path, latent_state_index_in_batch, last_actions, virtual_to_play_batch = tree_muzero.batch_traverse(
                         roots, pb_c_base, pb_c_init, discount_factor, min_max_stats_lst, results,
-                        to_play_batch
+                        to_play_batch, self._cfg.deterministic
                     )
                 else:
                     latent_state_index_in_search_path, latent_state_index_in_batch, last_actions, virtual_to_play_batch = tree_muzero.batch_traverse(
                         roots, pb_c_base, pb_c_init, discount_factor, min_max_stats_lst, results,
-                        copy.deepcopy(to_play_batch)
+                        copy.deepcopy(to_play_batch), self._cfg.deterministic
                     )
 
                 # obtain the latent state for leaf node
@@ -138,6 +179,7 @@ class UniZeroMCTSCtree(object):
                     latent_states.append(latent_state_batch_in_search_path[ix][iy])
 
                 latent_states = torch.from_numpy(np.asarray(latent_states)).to(self._cfg.device)
+
                 # TODO: .long() is only for discrete action
                 last_actions = torch.from_numpy(np.asarray(last_actions)).to(self._cfg.device).long()
 
@@ -153,8 +195,34 @@ class UniZeroMCTSCtree(object):
                 """
                 # search_depth is used for rope in UniZero
                 search_depth = results.get_search_len()
+                search_depth_array = np.asarray(search_depth, dtype=np.float64)
+                if search_depth_array.shape != (batch_size,) or not np.all(np.isfinite(search_depth_array)):
+                    raise RuntimeError(
+                        f'MCTS search depth must be finite and batch-aligned, got {search_depth_array.shape}'
+                    )
+                search_depth_sums += search_depth_array
+                search_depth_counts += 1
+                node_kwargs = {'parent_node_ids': list(zip(
+                    latent_state_index_in_search_path, latent_state_index_in_batch
+                ))} if node_cache else {}
                 # print(f'simulation_index:{simulation_index}, search_depth:{search_depth}, latent_state_index_in_search_path:{latent_state_index_in_search_path}')
-                network_output = model.recurrent_inference(state_action_history, simulation_index, search_depth, timestep)
+                if timestep is None:
+                    # for UniZero
+                    if task_id is not None:
+                        # multi task setting
+                        network_output = model.recurrent_inference(state_action_history, simulation_index, search_depth, task_id=task_id, **node_kwargs)
+                    else:
+                        # single task setting
+                        network_output = model.recurrent_inference(state_action_history, simulation_index, search_depth, **node_kwargs)
+                else:
+                    # for UniZero using RoPE
+                    if task_id is not None:
+                        # multi task setting
+                        # network_output = model.recurrent_inference(state_action_history, simulation_index, search_depth, timestep, task_id=task_id) # TODO: support RoPE
+                        network_output = model.recurrent_inference(state_action_history, simulation_index, search_depth, task_id=task_id, **node_kwargs)
+                    else:
+                        # single task setting
+                        network_output = model.recurrent_inference(state_action_history, simulation_index, search_depth, timestep, **node_kwargs)
 
                 network_output.latent_state = to_detach_cpu_numpy(network_output.latent_state)
                 network_output.policy_logits = to_detach_cpu_numpy(network_output.policy_logits)
@@ -186,6 +254,9 @@ class UniZeroMCTSCtree(object):
                     min_max_stats_lst, results, virtual_to_play_batch
                 )
  
+            self.last_search_depth_mean = (
+                search_depth_sums / np.maximum(search_depth_counts, 1)
+            ).tolist()
             return first_action_latent_map
 
 
@@ -245,10 +316,9 @@ class MuZeroMCTSCtree(object):
         from lzero.mcts.ctree.ctree_muzero import mz_tree as ctree
         return ctree.Roots(active_collect_env_num, legal_actions)
 
-    # @profile
     def search(
             self, roots: Any, model: torch.nn.Module, latent_state_roots: List[Any], to_play_batch: Union[int,
-            List[Any]]
+            List[Any]], task_id: Optional[int] = None
     ) -> None:
         """
         Overview:
@@ -258,6 +328,7 @@ class MuZeroMCTSCtree(object):
             - roots (:obj:`Any`): a batch of expanded root nodes
             - latent_state_roots (:obj:`list`): the hidden states of the roots
             - to_play_batch (:obj:`list`): the to_play_batch list used in in self-play-mode board games
+            - task_id (:obj:`Optional[int]`): The global task ID for the current environments.
         """
         with torch.no_grad():
             model.eval()
@@ -317,6 +388,13 @@ class MuZeroMCTSCtree(object):
                     At the end of the simulation, the statistics along the trajectory are updated.
                 """
                 network_output = model.recurrent_inference(latent_states, last_actions)  # for classic muzero
+
+                if task_id is not None:
+                    # multi task setting
+                    network_output = model.recurrent_inference(latent_states, last_actions, task_id=task_id)
+                else:
+                    # single task setting
+                    network_output = model.recurrent_inference(latent_states, last_actions)
 
                 network_output.latent_state = to_detach_cpu_numpy(network_output.latent_state)
                 network_output.policy_logits = to_detach_cpu_numpy(network_output.policy_logits)
@@ -516,7 +594,6 @@ class MuZeroRNNFullObsMCTSCtree(object):
         """
         return tree_muzero.Roots(active_collect_env_num, legal_actions)
 
-    # @profile
     def search(
             self, roots: Any, model: torch.nn.Module, latent_state_roots: List[Any],
             world_model_latent_history_roots: List[Any], to_play_batch: Union[int, List[Any]], ready_env_id=None,
