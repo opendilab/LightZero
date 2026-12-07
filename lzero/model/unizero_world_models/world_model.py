@@ -1,6 +1,7 @@
 import logging
 import os
 from collections import OrderedDict, defaultdict
+from contextlib import nullcontext
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -10,7 +11,7 @@ import torch.nn.functional as F
 from einops import rearrange
 from lzero.model.common import SimNorm
 from lzero.model.utils import (calculate_dormant_ratio,
-                               calculate_effective_rank,
+                               calculate_effective_rank, capture_dormant_ratio,
                                compute_average_weight_magnitude)
 from torch.distributions import (Categorical, Independent, Normal,
                                  TanhTransform, TransformedDistribution)
@@ -2703,11 +2704,8 @@ class WorldModel(
         if self.analysis_dormant_ratio_weight_rank:
             # --- Dormant Ratio Calculation ---
             # Calculate the dormant ratio of the encoder to monitor neuron activity.
-            shape = batch['observations'].shape  # Original shape, e.g., (B, T, C, H, W)
-            # Reshape observations to create a single large batch for the encoder.
-            # E.g., (32, 5, 3, 64, 64) -> (160, 3, 64, 64)
-            inputs = batch['observations'].contiguous().view(-1, *shape[-3:])
-            
+            inputs = batch['observations'].flatten(0, 1)
+
             dormant_ratio_encoder_dict = calculate_dormant_ratio(
                 self.tokenizer.encoder, inputs.detach(), dormant_threshold=self.dormant_threshold
             )
@@ -2725,24 +2723,19 @@ class WorldModel(
             # This metric helps analyze the dimensionality and information content of the learned features.
             # The 'representation_layer_name' argument specifies the target layer within the model's named modules.
             
-            # Effective rank for the final linear layer of the encoder.
-            e_rank_last_linear = calculate_effective_rank(
-                self.tokenizer.encoder, inputs, representation_layer_name="last_linear"
+            encoder = self.tokenizer.encoder
+            encoder_layers = list(encoder.named_modules())
+            linear_layers = [name for name, layer in encoder_layers if isinstance(layer, nn.Linear)]
+            e_rank_last_linear = (
+                calculate_effective_rank(encoder, inputs, representation_layer_name=linear_layers[-1])
+                if linear_layers else 0.0
             )
-            # Effective rank for the SimNorm layer of the encoder.
-            e_rank_sim_norm = calculate_effective_rank(
-                self.tokenizer.encoder, inputs, representation_layer_name="sim_norm"
+            sim_norm_layer = next((name for name, layer in encoder_layers if isinstance(layer, SimNorm)), None)
+            e_rank_sim_norm = (
+                calculate_effective_rank(encoder, inputs, representation_layer_name=sim_norm_layer)
+                if sim_norm_layer is not None else 0.0
             )
 
-            # ==================== Clear Cache Using Correct API ====================
-            if self.use_new_cache_manager:
-                self.kv_cache_manager.clear_recur_cache()
-            else:
-                self.past_kv_cache_recurrent_infer.clear()
-            self.past_token_context_recurrent_infer.clear()
-            # =============================================================================
-            self.keys_values_wm_list.clear()
-            torch.cuda.empty_cache()
         else:
             dormant_ratio_encoder = torch.tensor(0.)
             avg_weight_mag_encoder = torch.tensor(0.)
@@ -2761,7 +2754,19 @@ class WorldModel(
             act_tokens = rearrange(batch['actions'], 'b l -> b l 1')
 
         # Forward pass to obtain predictions for observations, rewards, and policies
-        outputs = self.forward({'obs_embeddings_and_act_tokens': (obs_embeddings, act_tokens)}, start_pos=start_pos)
+        world_model_diagnostics = (
+            capture_dormant_ratio(self, self.dormant_threshold)
+            if self.analysis_dormant_ratio_weight_rank else nullcontext()
+        )
+        with world_model_diagnostics as world_model_ratios:
+            outputs = self.forward({'obs_embeddings_and_act_tokens': (obs_embeddings, act_tokens)}, start_pos=start_pos)
+        if world_model_ratios is not None:
+            dormant_ratio_transformer = world_model_ratios['transformer']
+            dormant_ratio_head = world_model_ratios['head']
+        else:
+            dormant_ratio_transformer = torch.tensor(0.)
+            dormant_ratio_head = torch.tensor(0.)
+
         if 'transition_mask' in batch:
             (outputs.logits_policy, outputs.logits_value,
              outputs.logits_rewards, outputs.logits_observations) = self.learner_decision_logits(
@@ -2880,28 +2885,6 @@ class WorldModel(
         elif self.obs_type == 'image_memory':
             latent_recon_loss = self.latent_recon_loss
             perceptual_loss = self.perceptual_loss
-
-        # ========= Logging for analysis =========
-        if self.analysis_dormant_ratio_weight_rank:
-            # Calculate dormant ratio of the world model
-            dormant_ratio_world_model = calculate_dormant_ratio(self, {
-                'obs_embeddings_and_act_tokens': (obs_embeddings.detach(), act_tokens.detach())},
-                                                          dormant_threshold=self.dormant_threshold)
-            dormant_ratio_transformer = dormant_ratio_world_model['transformer']
-            dormant_ratio_head = dormant_ratio_world_model['head']
-
-            # ==================== Clear Cache Using Correct API ====================
-            if self.use_new_cache_manager:
-                self.kv_cache_manager.clear_recur_cache()
-            else:
-                self.past_kv_cache_recurrent_infer.clear()
-            self.past_token_context_recurrent_infer.clear()
-            # =============================================================================
-            self.keys_values_wm_list.clear()
-            torch.cuda.empty_cache()
-        else:
-            dormant_ratio_transformer = torch.tensor(0.)
-            dormant_ratio_head = torch.tensor(0.)
 
         # For training stability, use target_tokenizer to compute the true next latent state representations
         with torch.no_grad():

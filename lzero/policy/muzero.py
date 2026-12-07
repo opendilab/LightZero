@@ -1,4 +1,5 @@
 import copy
+from contextlib import nullcontext
 from typing import List, Dict, Any, Tuple, Union, Optional
 
 import numpy as np
@@ -14,7 +15,7 @@ from torch.nn import L1Loss
 from lzero.mcts import MuZeroMCTSCtree as MCTSCtree
 from lzero.mcts import MuZeroMCTSPtree as MCTSPtree
 from lzero.model import ImageTransforms
-from lzero.model.utils import calculate_dormant_ratio
+from lzero.model.utils import capture_dormant_ratio
 from lzero.policy import scalar_transform, InverseScalarTransform, cross_entropy_loss, phi_transform, \
     DiscreteSupport, to_torch_float_tensor, mz_network_output_unpack, select_action, negative_cosine_similarity, \
     prepare_obs, configure_optimizers
@@ -115,6 +116,7 @@ class MuZeroPolicy(Policy):
         eval_offline=False,
         # (bool) Whether to calculate the dormant ratio.
         calculate_dormant_ratio=False,
+        dormant_threshold=1e-2,
         # (bool) Whether to analyze simulation normalization.
         analysis_sim_norm=False,
         # (bool) Whether to analyze dormant ratio.
@@ -424,16 +426,19 @@ class MuZeroPolicy(Policy):
         # ==============================================================
         # the core initial_inference in MuZero policy.
         # ==============================================================
-        network_output = self._learn_model.initial_inference(obs_batch)
+        encoder_diagnostics = (
+            capture_dormant_ratio(self._learn_model.representation_network, self._cfg.dormant_threshold)
+            if self._cfg.calculate_dormant_ratio else nullcontext()
+        )
+        with encoder_diagnostics as encoder_ratios:
+            network_output = self._learn_model.initial_inference(obs_batch)
+        if encoder_ratios is not None:
+            self.dormant_ratio_encoder = encoder_ratios['global']
 
         # value_prefix shape: (batch_size, 10), the ``value_prefix`` at the first step is zero padding.
         latent_state, reward, value, policy_logits = mz_network_output_unpack(network_output)
 
         # ========= logging for analysis =========
-        # calculate dormant ratio of encoder
-        if self._cfg.calculate_dormant_ratio:
-            self.dormant_ratio_encoder = calculate_dormant_ratio(self._learn_model.representation_network, obs_batch.detach(),
-                                                           dormant_threshold=self._cfg.dormant_threshold)
         # calculate L2 norm of latent state
         latent_state_l2_norms = torch.norm(latent_state.view(latent_state.shape[0], -1), p=2, dim=1).mean()
         # ========= logging for analysis ===============
@@ -482,30 +487,15 @@ class MuZeroPolicy(Policy):
             # unroll with the dynamics function: predict the next ``latent_state``, ``reward``,
             # given current ``latent_state`` and ``action``.
             # And then predict policy_logits and value with the prediction function.
-            network_output = self._learn_model.recurrent_inference(latent_state, action_batch[:, step_k])
+            dynamics_diagnostics = (
+                capture_dormant_ratio(self._learn_model.dynamics_network, self._cfg.dormant_threshold)
+                if step_k == self._cfg.num_unroll_steps - 1 and self._cfg.calculate_dormant_ratio else nullcontext()
+            )
+            with dynamics_diagnostics as dynamics_ratios:
+                network_output = self._learn_model.recurrent_inference(latent_state, action_batch[:, step_k])
+            if dynamics_ratios is not None:
+                self.dormant_ratio_dynamics = dynamics_ratios['global']
             latent_state, reward, value, policy_logits = mz_network_output_unpack(network_output)
-
-            # ========= logging for analysis ===============
-            if step_k == self._cfg.num_unroll_steps - 1 and self._cfg.calculate_dormant_ratio:
-                # calculate dormant ratio of encoder
-                action_tmp = action_batch[:, step_k]
-                if len(action_tmp.shape) == 1:
-                    action = action.unsqueeze(-1)
-                # transform action to one-hot encoding.
-                # action_one_hot shape: (batch_size, action_space_size), e.g., (8, 4)
-                action_one_hot = torch.zeros(action_tmp.shape[0], policy_logits.shape[-1], device=action_tmp.device)
-                # transform action to torch.int64
-                action_tmp = action_tmp.long()
-                action_one_hot.scatter_(1, action_tmp, 1)
-                action_encoding_tmp = action_one_hot.unsqueeze(-1).unsqueeze(-1)
-                action_encoding = action_encoding_tmp.expand(
-                    latent_state.shape[0], policy_logits.shape[-1], latent_state.shape[2], latent_state.shape[3]
-                )
-                state_action_encoding = torch.cat((latent_state, action_encoding), dim=1)
-                self.dormant_ratio_dynamics = calculate_dormant_ratio(self._learn_model.dynamics_network,
-                                                                state_action_encoding.detach(),
-                                                                dormant_threshold=self._cfg.dormant_threshold)
-            # ========= logging for analysis ===============
 
             # transform the scaled value or its categorical representation to its original value,
             # i.e. h^(-1)(.) function in paper https://arxiv.org/pdf/1805.11593.pdf.

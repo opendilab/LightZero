@@ -53,7 +53,8 @@ def test_mountain_car_seed_and_truncation():
 
 
 @pytest.mark.timeout(180)
-def test_muzero_collect_replay_and_learn(tmp_path, monkeypatch):
+@pytest.mark.parametrize('dormant_ratio', [False, True])
+def test_muzero_collect_replay_and_learn(tmp_path, monkeypatch, dormant_ratio):
     from lzero.entry import train_muzero
     from lzero.model.muzero_model_mlp import MuZeroModelMLP
     from zoo.classic_control.cartpole.config.cartpole_muzero_config import main_config, create_config
@@ -67,7 +68,8 @@ def test_muzero_collect_replay_and_learn(tmp_path, monkeypatch):
     cfg.policy.update(cuda=False, collector_env_num=2, evaluator_env_num=1, n_episode=2,
                       batch_size=4, game_segment_length=8, num_unroll_steps=3, td_steps=3,
                       num_simulations=3, update_per_collect=1, replay_buffer_size=1000,
-                      reanalyze_ratio=0, ssl_loss_weight=0, use_wandb=False)
+                      reanalyze_ratio=0, ssl_loss_weight=0, use_wandb=False,
+                      calculate_dormant_ratio=dormant_ratio)
     cfg.policy.model.update(latent_state_dim=32, self_supervised_learning_loss=False)
     create.env_manager.type = 'base'
     model = MuZeroModelMLP(**cfg.policy.model)
@@ -77,3 +79,6 @@ def test_muzero_collect_replay_and_learn(tmp_path, monkeypatch):
     assert all(torch.isfinite(value).all() for value in parameters.values())
     assert any(not torch.equal(before[name], value) for name, value in parameters.items())
     assert policy.learn_mode is not None
+    if dormant_ratio:
+        assert 0.0 <= policy.dormant_ratio_encoder <= 100.0
+        assert 0.0 <= policy.dormant_ratio_dynamics <= 100.0
