@@ -18,6 +18,16 @@ UniZero 为每次环境决策建一棵搜索树。串行搜索每次沿 PUCT 走
 
 两种批处理共用同一个历史窗口。上下文饱和时，父节点保留 17 个 token。加入动作后预测奖励和后继，再拼入预测的后继，用 19 个 token 计算策略和值，随后裁回 17 个。 [世界模型](https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/model/unizero_world_models/world_model.py)
 
+## 与 LeafP、TreeP、RootP 的关系
+
+经典分类区分并行工作从哪里开始，以及各路搜索是否共用一棵树。 [Chaslot 等，2008](https://doi.org/10.1007/978-3-540-87608-3_6)
+
+- **LeafP（叶并行）**先选中一个叶子，再从同一个叶子出发并行做多次 rollout（模拟对局）。
+- **TreeP（树并行）**让多个模拟共享一棵搜索树，经典实现常用虚拟损失（Virtual Loss）降低在途路径的选择优先级。`leaves4` 是这种共享树思路的同步批处理变体。每轮依次选出不同叶子，用待完成访问计数调整 PUCT 探索项，合批推理后逐叶回传。
+- **RootP（根并行）**从同一局面分别建独立的搜索树，最后合并根动作的统计。UniZero 的跨环境合批处理各环境自己的根，并分别保留各棵树的统计。
+
+同父预取是树内的模型推理优化。它提前计算候选边的预测，每棵树仍逐次选边和回传。
+
 ## 与 WU-UCT 和 Batch MCTS 的关系
 
 - **WU-UCT** 为正在执行、结果尚未返回的模拟记账，并让计数参与下一次 UCT 选择。UniZero 将这一思路用在 PUCT 的探索项。待完成访问改变探索计数，真实回传更新价值。 [WU-UCT 论文](https://arxiv.org/abs/1810.11755) · [开源实现](https://github.com/liuanji/WU-UCT) · [并行误差分析](https://arxiv.org/abs/2006.08785)

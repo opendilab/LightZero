@@ -55,7 +55,7 @@ MsPacman 的 `control` 与 `history` 对照使用同一版本。两组都有采�
 `fast` 用 `--retain-context-activations` 将 `checkpoint_learner_context_heads` 设为 `False`。学习端保留历史窗口前向计算的 Transformer 激活，反向传播直接复用，减少重算。三次固定 batch 的配对更新后，模型、目标网络、优化器和 CUDA 随机数状态逐字节一致。第三个 batch 有 256 条样本，更新耗时中位数由 **1.45 s 降至 1.04 s**，峰值张量显存由 **8.6 GiB 升至 18.5 GiB**。长训的 `fast` 版本还包含允许非终止片尾观测参与 bootstrap 的修复。单步配对测出了保留激活的提速，同步数的长训分差则涉及多项改动。[激活保留实现](https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/model/unizero_world_models/reanalysis_context.py) · [片尾回归测试](https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/mcts/tests/test_unizero_replay_boundaries.py)
 
 - **`history_td5_fast_siblings`** 在 `fast` 上启用 `--mcts-sibling-batch-size 3`。一次选中一条边，并顺手预测同父节点下最多两条候选边。选中的边立即回传，其余预测留在缓存，等 PUCT 真正选中对应边时再用。
-- **`leaves4`** 使用 `--mcts-leaf-batch-size 4`。同一棵树先选出最多四个不同叶子，并暂记沿途访问，再把父节点历史和动作合成批次推理。推理完成后，每个入批叶子都回传一次。采集 25 次、评估 50 次的总预算保持不变。[两种流程的树图与实现](unizero_pong_parallel_search_zh.md)
+- **`leaves4`** 使用 `--mcts-leaf-batch-size 4`。同一棵树先选出最多四个不同叶子，并暂记沿途访问，再把父节点历史和动作合成批次推理。推理完成后，每个入批叶子都回传一次。采集 25 次、评估 50 次的总预算保持不变。[树搜索图与并行 MCTS 分类](unizero_pong_parallel_search_zh.md)
 
 从 0 步评估到 500k 评估，`history`、串行 `fast` 和 `fast_siblings` 分别用时 **23.8、20.2、17.0 h**，含采集、更新、期间评估和保存。普通 `history` 的采集和评估分别占 4.99 h 和 0.73 h。保留激活减少学习端耗时，搜索合批减少采集和评估中的树搜索耗时。
 
