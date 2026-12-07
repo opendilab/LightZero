@@ -504,6 +504,16 @@ def ddp_all_reduce_sum(tensor: torch.Tensor) -> torch.Tensor:
 # Reinforcement Learning Workflow Utilities
 # ==============================================================================
 
+def initialize_policy_weights(policy: Policy, checkpoint: dict) -> None:
+    """Set the online and target weights while keeping the fresh optimizer state."""
+    weights = checkpoint.get('model', checkpoint)
+    state = policy.learn_mode.state_dict()
+    state['model'] = weights
+    if 'target_model' in state:
+        state['target_model'] = weights
+    policy.learn_mode.load_state_dict(state)
+
+
 def calculate_update_per_collect(
     cfg: EasyDict,
     new_data: List[List[torch.Tensor]],

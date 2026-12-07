@@ -1,373 +1,293 @@
+"""Standard chess for LightZero with the PettingZoo action encoding."""
+
 import copy
+from datetime import datetime
 import logging
 import os
-from collections import defaultdict
-from datetime import datetime
+from pathlib import Path
 from typing import List
 
 import chess
 import numpy as np
 from ding.envs.env.base_env import BaseEnvTimestep
 from ding.utils.registry_factory import ENV_REGISTRY
+from easydict import EasyDict
 from gymnasium import spaces
 from pettingzoo.classic.chess import chess_utils
 
-from zoo.board_games.chess.envs.chess_env import ChessEnv
+from .bot import ChessBot
+from .chess_env import ChessEnv
+
+ACTION_SPACE_SIZE = 8 * 8 * 73
+OBSERVATION_SHAPE = (20, 8, 8)
+
+
+def _action_for_move(board: chess.Board, move: chess.Move) -> int:
+    if board.turn == chess.BLACK:
+        move = chess_utils.mirror_move(move)
+    notation = move.uci()
+    if notation not in chess_utils.moves_to_actions:
+        chess_utils.make_move_mapping(notation)
+    return chess_utils.moves_to_actions[notation]
 
 
 @ENV_REGISTRY.register('chess_lightzero')
 class ChessLightZeroEnv(ChessEnv):
+    config = dict(
+        battle_mode='self_play_mode',
+        observation_layout='hwc',
+        scale=True,
+        bot_difficulty='easy',
+        agent_vs_human=False,
+        alphazero_mcts_ctree=False,
+        prob_random_agent=0.0,
+        prob_expert_agent=0.0,
+        max_episode_steps=512,
+        render_mode=None,
+        replay_path=None,
+    )
+
+    @classmethod
+    def default_config(cls):
+        config = EasyDict(copy.deepcopy(cls.config))
+        config.cfg_type = cls.__name__ + 'Dict'
+        return config
+
     def __init__(self, cfg=None):
-        if cfg is None:
-            cfg = {}
-        self.cfg = cfg
+        self.cfg = self.default_config()
+        if cfg is not None:
+            self.cfg.update(cfg)
         self.board_size = 8
         self.players = [1, 2]
-        self.channel_last = cfg.channel_last
-        self.scale = cfg.scale
-        self.battle_mode = cfg.battle_mode
-        assert self.battle_mode in ['self_play_mode', 'play_with_bot_mode', 'eval_mode']
+        self.battle_mode = self.cfg.battle_mode
+        if self.battle_mode not in ('self_play_mode', 'play_with_bot_mode', 'eval_mode'):
+            raise ValueError(f'unsupported chess battle mode: {self.battle_mode!r}')
         self.battle_mode_in_simulation_env = 'self_play_mode'
-        self.prob_random_agent = cfg.prob_random_agent
-        self.prob_expert_agent = cfg.prob_expert_agent
-        assert (self.prob_random_agent >= 0 and self.prob_expert_agent == 0) or (
-                self.prob_random_agent == 0 and self.prob_expert_agent >= 0), \
-            f'self.prob_random_agent:{self.prob_random_agent}, self.prob_expert_agent:{self.prob_expert_agent}'
-        self.agent_vs_human = cfg.agent_vs_human
-        self.alphazero_mcts_ctree = cfg.alphazero_mcts_ctree
-        self._replay_path = cfg.replay_path if hasattr(cfg, "replay_path") and cfg.replay_path is not None else None
+        self.agent_vs_human = self.cfg.agent_vs_human
+        self.alphazero_mcts_ctree = self.cfg.alphazero_mcts_ctree
+        self.scale = self.cfg.scale
+        self.channel_last = self.cfg.get('channel_last', self.cfg.observation_layout == 'hwc')
+        self.prob_random_agent = self.cfg.prob_random_agent
+        self.prob_expert_agent = self.cfg.prob_expert_agent
+        self.max_episode_steps = int(self.cfg.max_episode_steps)
+        if self.max_episode_steps < 1:
+            raise ValueError('max_episode_steps must be positive')
+        if self.cfg.observation_layout not in ('hwc', 'chw'):
+            raise ValueError("observation_layout must be 'hwc' or 'chw'")
+        self._bot = ChessBot(self.cfg.bot_difficulty)
+        self._rng = np.random.default_rng()
+        self.render_mode = self.cfg.render_mode
+        self.screen_width = self.screen_height = self.cfg.get('screen_size', 800)
+        self._renderer = None
+        self._replay_path = self.cfg.replay_path
         self._save_replay_count = 0
-        self._observation_space = None
-        self._action_space = None
+        self._frames = []
+        self.board = chess.Board()
+        self.start_player_index = 0
+        self._observation_space = spaces.Dict(
+            observation=spaces.Box(
+                0, 1, shape=OBSERVATION_SHAPE if self.cfg.observation_layout == 'chw' else (8, 8, 20),
+                dtype=np.float32 if self.scale else np.bool_,
+            ),
+            action_mask=spaces.Box(0, 1, shape=(ACTION_SPACE_SIZE,), dtype=np.int8),
+        )
+        self._action_space = spaces.Discrete(ACTION_SPACE_SIZE)
+        self._reward_space = spaces.Box(-1, 1, shape=(1,), dtype=np.float32)
 
-        # self.board_history = np.zeros((8, 8, 104), dtype=bool)
-
-        self.render_mode = self.cfg.get("render_mode", None)
-        self.screen_height = self.screen_width = self.cfg.get("screen_size", 800)
-        assert self.render_mode is None or self.render_mode in self.metadata["render_modes"]
-
-        self.transposition_table = defaultdict(dict)
+    def _legal_moves(self):
+        return {_action_for_move(self.board, move): move for move in self.board.legal_moves}
 
     @property
     def legal_actions(self):
-        return chess_utils.legal_moves(self.board)
+        return list(self._legal_moves())
+
+    def get_action_index(self, move, board):
+        return _action_for_move(board, move)
+
+    def action_to_string(self, action):
+        return chess_utils.action_to_move(self.board, action, self.current_player_index).uci()
 
     def observe(self, agent_index):
-        try:
-            observation = chess_utils.get_observation(self.board, agent_index).astype(float)  # TODO
-        except Exception as e:
-            print('debug')
-
-        # TODO:
-        # observation = np.dstack((observation[:, :, :7], self.board_history))
-        # We need to swap the white 6 channels with black 6 channels
-        # if agent_index == 1:
-        #     # 1. Mirror the board
-        #     observation = np.flip(observation, axis=0)
-        #     # 2. Swap the white 6 channels with the black 6 channels
-        #     for i in range(1, 9):
-        #         tmp = observation[..., 13 * i - 6 : 13 * i].copy()
-        #         observation[..., 13 * i - 6 : 13 * i] = observation[
-        #             ..., 13 * i : 13 * i + 6
-        #         ]
-        #         observation[..., 13 * i : 13 * i + 6] = tmp
-
-        action_mask = np.zeros(4672, dtype=np.int8)
-        action_mask[chess_utils.legal_moves(self.board)] = 1
-        return {'observation': observation, 'action_mask': action_mask}
+        board = self.board
+        if board.halfmove_clock > 127:
+            # The PettingZoo halfmove plane has 64 possible bits.
+            board = board.copy(stack=False)
+            board.halfmove_clock = 127
+        observation = chess_utils.get_observation(board, agent_index)
+        if agent_index or board is not self.board:
+            # Mirroring creates a new board without the move stack.
+            observation[..., 19] = self.board.is_repetition(2)
+        observation = observation.astype(np.float32 if self.scale else np.bool_)
+        if self.cfg.observation_layout == 'chw':
+            observation = np.ascontiguousarray(observation.transpose(2, 0, 1))
+        mask = np.zeros(ACTION_SPACE_SIZE, dtype=np.int8)
+        mask[self.legal_actions] = 1
+        return dict(observation=observation, action_mask=mask)
 
     def current_state(self):
-        """
-        Overview:
-            Get the current state from the player's perspective.
-            self.board is a Board object from the python-chess library, used to represent the state of the board.
-        """
-        # TODO: more efficient observation
         return None, self.observe(self.current_player_index)['observation']
 
+    def _observation(self):
+        index = self.current_player_index
+        self_play = self.battle_mode == 'self_play_mode'
+        plies = len(self.board.move_stack)
+        return dict(
+            **self.observe(index),
+            board=self.board.fen(), current_player_index=index,
+            to_play=self.current_player if self_play else -1,
+            timestep=np.int64(plies if self_play else plies // 2),
+        )
+
     def get_done_winner(self):
-        """
-        Overview:
-            Check if the game is over and determine the winning player. Returns 'done' and 'winner'.
-        Returns:
-            - outputs (:obj:`Tuple`): A tuple containing 'done' and 'winner'
-                - If player 1 wins, 'done' = True, 'winner' = 1
-                - If player 2 wins, 'done' = True, 'winner' = 2
-                - If it's a draw, 'done' = True, 'winner' = -1
-                - If the game is not over, 'done' = False, 'winner' = -1
-        """
-        done = self.board.is_game_over()
-        result = self.board.result(claim_draw=True)
-        if result == "*":
-            winner = -1
-        else:
-            winner = chess_utils.result_to_int(result)
-
-        if not done:
-            winner = -1
-
-        return done, winner
+        outcome = self.board.outcome()
+        if outcome is not None:
+            winner = -1 if outcome.winner is None else 1 if outcome.winner == chess.WHITE else 2
+            return True, winner
+        return len(self.board.move_stack) >= self.max_episode_steps, -1
 
     def reset(self, start_player_index=0, init_state=None, katago_policy_init=False, katago_game_state=None):
-        if self.alphazero_mcts_ctree and init_state is not None:
-            # Convert byte string to np.ndarray
-            init_state = np.frombuffer(init_state, dtype=np.int32)
+        if isinstance(init_state, (bytes, bytearray)):
+            init_state = init_state.decode('ascii')
+        self.board = chess.Board(init_state) if init_state is not None else chess.Board()
+        if init_state is None:
+            self.current_player = start_player_index + 1
+        self.start_player_index = self.current_player_index
+        self._frames = []
+        return self._observation()
 
-        if self.scale:
-            self._observation_space = spaces.Dict(
-                {
-                    'observation': spaces.Box(low=0, high=1, shape=(8, 8, 20), dtype=np.float32),
-                    'action_mask': spaces.Box(low=0, high=1, shape=(4672,), dtype=np.float32)
-                }
-            )
-        else:
-            self._observation_space = spaces.Dict(
-                {
-                    'observation': spaces.Box(low=0, high=1, shape=(8, 8, 20), dtype=bool),
-                    'action_mask': spaces.Box(low=0, high=1, shape=(4672,), dtype=np.int8)
-                }
-            )
-        self._action_space = spaces.Discrete(8 * 8 * 73)
-        self._reward_space = spaces.Box(low=0, high=1, shape=(1,), dtype=np.float32)
-        self.start_player_index = start_player_index
-        self._current_player = self.players[self.start_player_index]
-        if init_state is not None:
-            self.board = chess.Board(init_state)
-        else:
-            self.board = chess.Board()
+    def _push(self, action):
+        player = self.current_player
+        legal = self._legal_moves()
+        move = legal.get(int(action))
+        if move is None:
+            logging.warning('Illegal chess action %s. Selecting a seeded legal fallback.', action)
+            move = legal[self.random_action()]
+        self.board.push(move)
+        done, winner = self.get_done_winner()
+        reward = 0.0 if winner == -1 else 1.0 if winner == player else -1.0
+        return reward, done, winner
 
-        action_mask = np.zeros(4672, dtype=np.int8)
-        action_mask[chess_utils.legal_moves(self.board)] = 1
-        # self.board_history = np.zeros((8, 8, 104), dtype=bool)
-
-        if self.battle_mode == 'play_with_bot_mode' or self.battle_mode == 'eval_mode':
-            obs = {
-                'observation': self.observe(self.current_player_index)['observation'],
-                'action_mask': action_mask,
-                'board': self.board.fen(),
-                'current_player_index': self.start_player_index,
-                'to_play': -1
-            }
-        elif self.battle_mode == 'self_play_mode':
-            obs = {
-                'observation': self.observe(self.current_player_index)['observation'],
-                'action_mask': action_mask,
-                'board': self.board.fen(),
-                'current_player_index': self.start_player_index,
-                'to_play': self.current_player
-            }
-        if self._replay_path is not None:
-            self._frames = []
-
-        self.transposition_table = defaultdict(dict)
-
-        return obs
+    def _player_step(self, action):
+        reward, done, winner = self._push(action)
+        info = dict(eval_episode_return=0.0 if winner == -1 else 1.0 if winner == 1 else -1.0) if done else {}
+        return BaseEnvTimestep(self._observation(), reward, done, info)
 
     def step(self, action):
         if self.battle_mode == 'self_play_mode':
-            if self.prob_random_agent > 0:
-                if np.random.rand() < self.prob_random_agent:
-                    action = self.random_action()
-            elif self.prob_expert_agent > 0:
-                if np.random.rand() < self.prob_expert_agent:
-                    action = self.bot_action()
+            if self.prob_random_agent and self._rng.random() < self.prob_random_agent:
+                action = self.random_action()
+            elif self.prob_expert_agent and self._rng.random() < self.prob_expert_agent:
+                action = self.bot_action()
+            return self._player_step(action)
 
-            timestep = self._player_step(action)
-            if timestep.done:
-                # The eval_episode_return is calculated from Player 1's perspective。
-                timestep.info['eval_episode_return'] = -timestep.reward if timestep.obs[
-                                                                               'to_play'] == 1 else timestep.reward
-            return timestep
-        elif self.battle_mode == 'play_with_bot_mode':
-            timestep_player1 = self._player_step(action)
-            if timestep_player1.done:
-                timestep_player1.obs['to_play'] = -1
-                return timestep_player1
-
-            bot_action = self.bot_action()
-            timestep_player2 = self._player_step(bot_action)
-
-            timestep_player2.info['eval_episode_return'] = -timestep_player2.reward
-            timestep_player2 = timestep_player2._replace(reward=-timestep_player2.reward)
-
-            timestep = timestep_player2
-            timestep.obs['to_play'] = -1
-
-            return timestep
-        elif self.battle_mode == 'eval_mode':
-            timestep_player1 = self._player_step(action)
-            if timestep_player1.done:
-                timestep_player1.obs['to_play'] = -1
-
-                if self._replay_path is not None:
-                    if not os.path.exists(self._replay_path):
-                        os.makedirs(self._replay_path)
-                    timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-                    path = os.path.join(
-                        self._replay_path,
-                        'chess_{}_{}_{}.mp4'.format(os.getpid(), timestamp, self._save_replay_count)
-                    )
-                    self.display_frames_as_mp4(self._frames, path)
-                    print(f'replay {path} saved!')
-                    self._save_replay_count += 1
-
-                return timestep_player1
-
-            if self.agent_vs_human:
-                bot_action = self.human_to_action()
-            else:
-                bot_action = self.bot_action()
-
-            if self._replay_path is not None:
+        reward, done, _ = self._push(action)
+        record = self.battle_mode == 'eval_mode' and self._replay_path is not None
+        if record:
+            self._frames.append(self.render(mode='rgb_array'))
+        if not done:
+            reply = self.human_to_action() if self.battle_mode == 'eval_mode' and self.agent_vs_human else self.bot_action()
+            opponent_reward, done, _ = self._push(reply)
+            reward = -opponent_reward
+            if record:
                 self._frames.append(self.render(mode='rgb_array'))
-            timestep_player2 = self._player_step(bot_action)
-            if self._replay_path is not None:
-                self._frames.append(self.render(mode='rgb_array'))
-
-            timestep_player2.info['eval_episode_return'] = -timestep_player2.reward
-            timestep_player2 = timestep_player2._replace(reward=-timestep_player2.reward)
-
-            timestep = timestep_player2
-            timestep.obs['to_play'] = -1
-
-            if timestep_player2.done:
-                if self._replay_path is not None:
-                    if not os.path.exists(self._replay_path):
-                        os.makedirs(self._replay_path)
-                    timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-                    path = os.path.join(
-                        self._replay_path,
-                        'chess_{}_{}_{}.mp4'.format(os.getpid(), timestamp, self._save_replay_count)
-                    )
-                    self.display_frames_as_mp4(self._frames, path)
-                    print(f'replay {path} saved!')
-                    self._save_replay_count += 1
-
-            return timestep
-
-    def _player_step(self, action):
-        if isinstance(action, np.ndarray):
-            action = int(action)
-
-        if action not in self.legal_actions:
-            logging.warning(
-                f"You input illegal action: {action}, the legal_actions are {self.legal_actions}. "
-                f"Now we randomly choice a action from self.legal_actions."
-            )
-            action = np.random.choice(self.legal_actions)
-
-        current_agent = self.current_player_index
-
-        # TODO: Update board history
-        # next_board = chess_utils.get_observation(self.board, current_agent)
-        # self.board_history = np.dstack((next_board[:, :, 7:], self.board_history[:, :, :-13]))
-
-        chosen_move = chess_utils.action_to_move(self.board, action, current_agent)
-        assert chosen_move in self.board.legal_moves
-        self.board.push(chosen_move)
-
-        done = self.board.is_game_over()
-        result = self.board.result(claim_draw=True)
-        if result == "*":
-            reward = 0.
-        else:
-            reward = chess_utils.result_to_int(result)
-
-        if self.current_player == 1:
-            reward = -reward
-
-        info = {}
-        if done:
-            info['eval_episode_return'] = reward
-
-        action_mask = np.zeros(4672, dtype=np.int8)
-        action_mask[chess_utils.legal_moves(self.board)] = 1
-
-        obs = {
-            'observation': self.observe(self.current_player_index)['observation'],
-            'action_mask': action_mask,
-            'board': self.board.fen(),
-            'current_player_index': 1 - self.current_player_index,
-            'to_play': self.next_player
-        }
-
-        self.current_player = self.next_player
-
-        return BaseEnvTimestep(obs, reward, done, info)
+        if record and done:
+            directory = Path(self._replay_path)
+            directory.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime('%Y%m%d%H%M%S')
+            path = directory / f'chess_{os.getpid()}_{stamp}_{self._save_replay_count}.mp4'
+            self.display_frames_as_mp4(self._frames, str(path))
+            self._save_replay_count += 1
+        return BaseEnvTimestep(self._observation(), reward, done, dict(eval_episode_return=reward) if done else {})
 
     @property
     def current_player(self):
-        return self._current_player
-
-    @property
-    def current_player_index(self):
-        return 0 if self._current_player == 1 else 1
-
-    @property
-    def next_player(self):
-        return self.players[0] if self.current_player == self.players[1] else self.players[1]
+        return self.current_player_index + 1
 
     @current_player.setter
     def current_player(self, value):
-        self._current_player = value
+        if value not in (1, 2):
+            raise ValueError('the chess player must be 1 or 2')
+        self.board.turn = value == 1
+
+    @property
+    def current_player_index(self):
+        return int(self.board.turn == chess.BLACK)
+
+    @property
+    def next_player(self):
+        return 3 - self.current_player
+
+    def to_play_str(self):
+        return 'white' if self.board.turn == chess.WHITE else 'black'
 
     def random_action(self):
-        action_list = chess_utils.legal_moves(self.board)
-        return np.random.choice(action_list)
+        return int(self._rng.choice(self.legal_actions))
+
+    def bot_action(self):
+        return _action_for_move(self.board, self._bot.choose_move(self.board, self._rng))
+
+    def clone(self):
+        env = copy.copy(self)
+        env.board = self.board.copy()
+        env._rng = copy.deepcopy(self._rng)
+        env._renderer = None
+        env._frames = []
+        return env
 
     def simulate_action(self, action):
-        if action not in chess_utils.legal_moves(self.board):
-            raise ValueError("action {0} on board {1} is not legal".format(action, self.board.fen()))
-        new_board = copy.deepcopy(self.board)
-        new_board.push(chess_utils.action_to_move(self.board, action, self.current_player_index))
-        if self.start_player_index == 0:
-            start_player_index = 1
-        else:
-            start_player_index = 0
-        next_simulator_env = copy.deepcopy(self)
-        next_simulator_env.reset(start_player_index, init_state=new_board.fen())
-        return next_simulator_env
+        if action not in self.legal_actions:
+            raise ValueError(f'action {action} is illegal at {self.board.fen()}')
+        env = self.clone()
+        env._push(action)
+        env.start_player_index = env.current_player_index
+        return env
+
+    def board_matrix(self):
+        board = np.zeros((8, 8), dtype=np.int8)
+        for square, piece in self.board.piece_map().items():
+            board[chess.square_rank(square), chess.square_file(square)] = piece.piece_type * (1 if piece.color else -1)
+        return board
 
     def render(self, mode='human'):
+        if mode == 'rgb_array':
+            if self._renderer is None:
+                self._renderer = ChessEnv(dict(render_mode=mode, screen_size=self.screen_width))
+            self._renderer.board = self.board
+            return self._renderer.render(mode=mode)
         print(self.board)
 
     @staticmethod
     def display_frames_as_mp4(frames: list, path: str, fps=5) -> None:
         import imageio
+
         imageio.mimwrite(path, frames, fps=fps)
 
     def seed(self, seed: int, dynamic_seed: bool = True) -> None:
-        self._seed = seed
-        self._dynamic_seed = dynamic_seed
-        np.random.seed(self._seed)
+        self._rng = np.random.default_rng(seed)
 
     @property
-    def observation_space(self) -> spaces.Space:
+    def observation_space(self):
         return self._observation_space
 
     @property
-    def action_space(self) -> spaces.Space:
+    def action_space(self):
         return self._action_space
 
     @property
-    def reward_space(self) -> spaces.Space:
+    def reward_space(self):
         return self._reward_space
 
     @staticmethod
     def create_collector_env_cfg(cfg: dict) -> List[dict]:
-        collector_env_num = cfg.pop('collector_env_num')
-        cfg = copy.deepcopy(cfg)
-        return [cfg for _ in range(collector_env_num)]
+        env_num = cfg.pop('collector_env_num')
+        return [copy.deepcopy(cfg) for _ in range(env_num)]
 
     @staticmethod
     def create_evaluator_env_cfg(cfg: dict) -> List[dict]:
-        evaluator_env_num = cfg.pop('evaluator_env_num')
-        cfg = copy.deepcopy(cfg)
+        env_num = cfg.pop('evaluator_env_num')
+        cfg = EasyDict(copy.deepcopy(cfg))
         cfg.battle_mode = 'eval_mode'
-        return [cfg for _ in range(evaluator_env_num)]
+        return [copy.deepcopy(cfg) for _ in range(env_num)]
 
-    def __repr__(self) -> str:
-        return "LightZero Chess Env"
-
-    def close(self) -> None:
-        pass
+    def __repr__(self):
+        return 'LightZero Chess Env'

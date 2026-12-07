@@ -113,8 +113,9 @@ setup(
         *find_packages(include=('zoo', 'zoo.*')),
     ],
     package_data={
-        package_name: ['*.yaml']
-        for package_name in find_packages(include=('lzero.*',))
+        **{package_name: ['*.yaml'] for package_name in find_packages(include=('lzero.*',))},
+        'zoo.board_games.entry': ['web/*.html', 'web/*.css', 'web/*.js'],
+        'zoo.board_games.chess.envs': ['img/*.png'],
     },
     python_requires=">=3.7",
     install_requires=requirements,

@@ -733,15 +733,12 @@ class RepresentationNetworkUniZero(nn.Module):
         self.activation = activation
         self.embedding_dim = embedding_dim
 
-        # ==================== Modification Start ====================
-        if self.observation_shape[1] == 64:
-            # Fix: Replace hardcoded 64 with num_channels
-            self.last_linear = nn.Linear(num_channels * 8 * 8, self.embedding_dim, bias=False)
-
-        elif self.observation_shape[1] in [84, 96]:
-            # Fix: Replace hardcoded 64 with num_channels
-            self.last_linear = nn.Linear(num_channels * 6 * 6, self.embedding_dim, bias=False)
-        # ==================== Modification End ====================
+        height, width = observation_shape[-2:]
+        if downsample:
+            # DownSample skips its last stride-two pooling layer for height 64.
+            stride = 8 if height == 64 else 16
+            height, width = math.ceil(height / stride), math.ceil(width / stride)
+        self.last_linear = nn.Linear(num_channels * height * width, self.embedding_dim, bias=False)
 
         self.final_norm_option_in_encoder=final_norm_option_in_encoder
         # Initialize final_norm uniformly in __init__

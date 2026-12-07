@@ -19,7 +19,7 @@ from lzero.worker import MuZeroEvaluator as Evaluator
 from lzero.worker import MuZeroSegmentCollector as Collector
 from torch.utils.tensorboard import SummaryWriter
 
-from .utils import calculate_update_per_collect, log_buffer_memory_usage, random_collect
+from .utils import calculate_update_per_collect, initialize_policy_weights, log_buffer_memory_usage, random_collect
 
 timer = EasyTimer()
 
@@ -298,8 +298,11 @@ def train_unizero_segment(
     resume_train_iter, resume_envstep = 0, 0
     if model_path is not None:
         logging.info(f'Loading model from {model_path} begin...')
-        checkpoint = torch.load(model_path, map_location='cpu', weights_only=False)
-        if isinstance(checkpoint, dict) and 'model' in checkpoint:
+        weights_only = cfg.policy.get('load_weights_only', False)
+        checkpoint = torch.load(model_path, map_location='cpu', weights_only=weights_only)
+        if weights_only:
+            initialize_policy_weights(policy, checkpoint)
+        elif isinstance(checkpoint, dict) and 'model' in checkpoint:
             # Learner checkpoint: {'model', 'target_model', 'optimizer_world_model', 'last_iter',
             # 'last_step'}. UniZeroPolicy._load_state_dict_learn expects exactly this dict (it reads
             # the 'model' and 'target_model' keys itself).
@@ -308,7 +311,7 @@ def train_unizero_segment(
             policy.learn_mode.load_state_dict(checkpoint)
         else:
             # Raw model weights file.
-            policy._learn_model.load_state_dict(checkpoint)
+            initialize_policy_weights(policy, checkpoint)
         del checkpoint
         logging.info(f'Loading model from {model_path} end! '
                      f'(resume_train_iter={resume_train_iter}, resume_envstep={resume_envstep})')

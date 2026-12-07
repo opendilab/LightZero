@@ -7,9 +7,11 @@ on:
       - 'pyproject.toml'
       - 'lzero/**'
       - 'zoo/atari/**'
+      - 'zoo/board_games/**'
       - 'zoo/classic_control/**'
       - 'tests/test_numpy_training_compatibility.py'
       - 'tests/test_gymnasium_migration.py'
+      - 'tests/test_board_game_examples.py'
       - '.github/workflows/numpy-training.yml'
   workflow_dispatch:
 jobs:
@@ -53,3 +55,9 @@ jobs:
           zoo/atari/tests/test_atari_return_metrics.py
           zoo/atari/tests/test_atari_unizero_segment_config.py
           zoo/minigrid/tests/test_minigrid_muzero_rnd.py
+      - name: Exercise optional board-game dependencies and examples
+        if: matrix.python == '3.11' && matrix.numpy == 'numpy==1.26.4'
+        run: |
+          python -m pip install -r requirements-board_games.txt
+          python -m pytest -q tests/test_board_game_examples.py zoo/board_games/chinese_chess/test \
+            zoo/board_games/chess/envs/test_chess_lightzero_env.py zoo/board_games/go/envs/test_go_lightzero_env.py

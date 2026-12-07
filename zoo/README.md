@@ -6,14 +6,16 @@ Each visualization shows a representative render, game state, or text interactio
 
 ### Board games and puzzles
 
+[Train, play, and evaluate the board-game opponents](board_games/README.md).
+
 | Environment | Visualization | Actions | Example |
 | --- | :---: | --- | --- |
 | [Tic-Tac-Toe](board_games/tictactoe/) | <img src="../assets/zoo/tic-tac-toe.webp" width="180" alt="A Tic-Tac-Toe board with X and O marks"> | Discrete | [MuZero against a bot](board_games/tictactoe/config/tictactoe_muzero_bot_mode_config.py) · [AlphaZero self-play](board_games/tictactoe/config/tictactoe_alphazero_sp_mode_config.py) |
 | [Gomoku](board_games/gomoku/) | <img src="../assets/zoo/gomoku.webp" width="180" alt="Black and white stones on a Gomoku board"> | Discrete | [Gumbel AlphaZero](board_games/gomoku/config/gomoku_gumbel_alphazero_bot_mode_config.py) · [ReZero](board_games/gomoku/config/gomoku_rezero_mz_bot_mode_config.py) |
 | [Connect Four](board_games/connect4/) | <img src="../assets/zoo/connect-four.webp" width="180" alt="Red and black tokens in a blue Connect Four grid"> | Discrete | [MuZero self-play](board_games/connect4/config/connect4_muzero_sp_mode_config.py) |
-| [Chess](board_games/chess/) | <img src="../assets/zoo/chess.webp" width="180" alt="An opening position on a checkered chessboard"> | Discrete | [AlphaZero self-play](board_games/chess/config/chess_alphazero_sp_mode_config.py) |
-| [Chinese Chess (Xiangqi)](board_games/chinese_chess/) | <img src="../assets/zoo/xiangqi.webp" width="180" alt="Red and black Xiangqi pieces on either side of the river"> | Discrete | [AlphaZero and MuZero examples](board_games/chinese_chess/README.md) · [中文说明](board_games/chinese_chess/README_zh.md) |
-| [Go](board_games/go/) | <img src="../assets/zoo/go.webp" width="180" alt="Black and white stones on a nine-by-nine Go board"> | Discrete | [AlphaZero self-play](board_games/go/config/go_alphazero_sp-mode_config.py) |
+| [Chess](board_games/chess/) | <img src="../assets/zoo/chess.webp" width="180" alt="An opening position on a checkered chessboard"> | Discrete | [Training and web play](board_games/chess/README.md) · [AlphaZero self-play](board_games/chess/config/chess_alphazero_sp_mode_config.py) |
+| [Chinese Chess (Xiangqi)](board_games/chinese_chess/) | <img src="../assets/zoo/xiangqi.webp" width="180" alt="Red and black Xiangqi pieces on either side of the river"> | Discrete | [Training and web play](board_games/chinese_chess/README.md) · [中文说明](board_games/chinese_chess/README_zh.md) |
+| [Go 9×9 and 19×19](board_games/go/) | <img src="../assets/zoo/go.webp" width="180" alt="Black and white stones on a nine-by-nine Go board"> | Discrete | [Training and web play](board_games/go/README.md) |
 | [2048](game_2048/) | <img src="../assets/zoo/2048.webp" width="180" alt="Numbered tiles of different values on a 2048 board"> | Discrete | [MuZero](game_2048/config/muzero_2048_config.py) · [Stochastic MuZero](game_2048/config/stochastic_muzero_2048_config.py) |
 
 ### Arcade, exploration, and memory

@@ -467,9 +467,8 @@ class MuZeroPolicy(Policy):
         policy_loss = cross_entropy_loss(policy_logits, target_policy[:, 0])
         value_loss = cross_entropy_loss(value, target_value_categorical[:, 0])
 
-        prob = torch.softmax(policy_logits, dim=-1)
-        entropy = -(prob * prob.log()).sum(-1)
-        policy_entropy_loss = -entropy
+        # Compute entropy with log-softmax so underflowed probabilities are safe.
+        policy_entropy_loss = -cross_entropy_loss(policy_logits, policy_logits.softmax(dim=-1))
 
         reward_loss = torch.zeros(self._cfg.batch_size, device=self._cfg.device)
         consistency_loss = torch.zeros(self._cfg.batch_size, device=self._cfg.device)
@@ -537,9 +536,7 @@ class MuZeroPolicy(Policy):
             policy_loss += cross_entropy_loss(policy_logits, target_policy[:, step_k + 1])
 
             # Here we take the hypothetical step k = step_k + 1
-            prob = torch.softmax(policy_logits, dim=-1)
-            entropy = -(prob * prob.log()).sum(-1)
-            policy_entropy_loss += -entropy
+            policy_entropy_loss -= cross_entropy_loss(policy_logits, policy_logits.softmax(dim=-1))
 
             target_normalized_visit_count = target_policy[:, step_k + 1]
 
@@ -615,8 +612,9 @@ class MuZeroPolicy(Policy):
 
         if self._cfg.multi_gpu:
             self.sync_gradients(self._learn_model)
-        total_grad_norm_before_clip = torch.nn.utils.clip_grad_norm_(self._learn_model.parameters(),
-                                                                     self._cfg.grad_clip_value)
+        total_grad_norm_before_clip = torch.nn.utils.clip_grad_norm_(
+            self._learn_model.parameters(), self._cfg.grad_clip_value, error_if_nonfinite=True,
+        )
         self._optimizer.step()
         if self._cfg.piecewise_decay_lr_scheduler:
             self.lr_scheduler.step()
@@ -633,8 +631,8 @@ class MuZeroPolicy(Policy):
             predicted_rewards = predicted_rewards.reshape(-1).unsqueeze(-1)
 
         return_log_dict = {
-            'collect_mcts_temperature': self._collect_mcts_temperature,
-            'collect_epsilon': self.collect_epsilon,
+            'collect_mcts_temperature': getattr(self, '_collect_mcts_temperature', 0.0),
+            'collect_epsilon': getattr(self, 'collect_epsilon', 0.0),
             'cur_lr': self._optimizer.param_groups[0]['lr'],
             'weighted_total_loss': weighted_total_loss.item(),
             'total_loss': loss.mean().item(),
@@ -757,7 +755,10 @@ class MuZeroPolicy(Policy):
 
             pred_values = self.value_inverse_scalar_transform_handle(pred_values).detach().cpu().numpy()
             latent_state_roots = latent_state_roots.detach().cpu().numpy()
-            policy_logits = policy_logits.detach().cpu().numpy().tolist()
+            policy_logits = policy_logits.detach().cpu().numpy()
+            if not np.isfinite(policy_logits).all() or not np.isfinite(pred_values).all():
+                raise FloatingPointError('MuZero collector received a non-finite root prediction')
+            policy_logits = policy_logits.tolist()
 
             legal_actions = [np.nonzero(action_mask[j])[0].tolist() for j in range(active_collect_env_num)]
             if not self._cfg.collect_with_pure_policy:
@@ -908,7 +909,7 @@ class MuZeroPolicy(Policy):
 
             if not self._eval_model.training:
                 # if not in training, obtain the scalars of the value/reward
-                pred_values = self.value_inverse_scalar_transform_handle(pred_values).detach().cpu().numpy()  # shape（B, 1）
+                pred_values = self._mcts_eval.value_inverse_scalar_transform_handle(pred_values).detach().cpu().numpy()
                 latent_state_roots = latent_state_roots.detach().cpu().numpy()
                 policy_logits = policy_logits.detach().cpu().numpy().tolist()  # list shape（B, A）
 

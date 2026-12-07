@@ -7,7 +7,7 @@ from ding.utils import BUFFER_REGISTRY, EasyTimer
 from lzero.mcts.tree_search.mcts_ctree import MuZeroMCTSCtree as MCTSCtree
 from lzero.mcts.tree_search.mcts_ptree import MuZeroMCTSPtree as MCTSPtree
 from lzero.mcts.utils import prepare_observation
-from lzero.policy import DiscreteSupport, to_detach_cpu_numpy, concat_output, concat_output_value, inverse_scalar_transform
+from lzero.policy import DiscreteSupport, to_detach_cpu_numpy, concat_output, inverse_scalar_transform
 from .game_buffer import GameBuffer
 
 if TYPE_CHECKING:
@@ -482,39 +482,26 @@ class MuZeroGameBuffer(GameBuffer):
 
         batch_target_values, batch_rewards = [], []
         with torch.no_grad():
-            value_obs_list = prepare_observation(value_obs_list, self._cfg.model.model_type)
-
-            # split a full batch into slices of mini_infer_size: to save the GPU memory for more GPU actors
-            slices = int(np.ceil(transition_batch_size / self._cfg.mini_infer_size))
-            network_output = []
-            for i in range(slices):
-                beg_index = self._cfg.mini_infer_size * i
-                end_index = self._cfg.mini_infer_size * (i + 1)
-                m_obs = torch.from_numpy(value_obs_list[beg_index:end_index]).to(self._cfg.device)
-                # calculate the target value
-                if self.task_id is not None:
-                    m_output = model.initial_inference(m_obs, task_id=self.task_id)
-                else:
-                    m_output = model.initial_inference(m_obs)
-                
-
-                # if not in training, obtain the scalars of the value/reward
-                [m_output.latent_state, m_output.value, m_output.policy_logits] = to_detach_cpu_numpy(
-                    [
-                        m_output.latent_state,
-                        inverse_scalar_transform(m_output.value, self.value_support),
-                        m_output.policy_logits
-                    ]
-                )
-
-                network_output.append(m_output)
-
-            # concat the output slices after model inference
             if self._cfg.use_root_value:
-                value_list = np.array(root_values) # TODO
+                value_list = np.where(value_mask, np.asarray(root_values).reshape(-1), 0.0)
             else:
-                # use the predicted values
-                value_list = concat_output_value(network_output)
+                # Terminal and padded rows have no bootstrap value. Run target
+                # inference only on the valid observations and restore their order.
+                value_list = np.zeros(transition_batch_size)
+                valid_indices = np.flatnonzero(value_mask)
+                mini_batch = self._cfg.mini_infer_size
+                for start in range(0, len(valid_indices), mini_batch):
+                    indices = valid_indices[start:start + mini_batch]
+                    observations = prepare_observation(
+                        [value_obs_list[index] for index in indices], self._cfg.model.model_type,
+                    )
+                    tensor = torch.from_numpy(observations).to(self._cfg.device)
+                    kwargs = {} if self.task_id is None else {'task_id': self.task_id}
+                    output = model.initial_inference(tensor, **kwargs)
+                    values = inverse_scalar_transform(output.value, self.value_support)
+                    value_list[indices] = values.cpu().numpy().reshape(-1)
+            if not np.isfinite(value_list).all():
+                raise FloatingPointError('MuZero target network returned a non-finite bootstrap value')
 
             # get last state value
             if self._cfg.env_type == 'board_games' and to_play_segment[0][0] in [1, 2]:
@@ -530,9 +517,6 @@ class MuZeroGameBuffer(GameBuffer):
                 value_list = value_list.reshape(-1) * (
                     np.array([self._cfg.discount_factor for _ in range(transition_batch_size)]) ** td_steps_list
                 )
-            # if len(value_mask)>sum(value_mask):
-            #     print('have value mask')
-            value_list = value_list * np.array(value_mask)
             value_list = value_list.tolist()
             value_index = 0
 
