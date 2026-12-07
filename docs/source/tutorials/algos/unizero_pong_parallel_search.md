@@ -6,7 +6,7 @@
 
 UniZero runs MCTS for each environment decision. A serial visit selects an edge, calls the world model, and backs up the result. Cross-environment batching lets a GPU process edges from different trees. Within each tree, the next serial visit waits for the previous backup. Preparing several requests from one tree increases the work per inference batch and reduces small model calls and CPU/GPU synchronization. [Serial and batched search entry points](https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/mcts/tree_search/mcts_ctree.py)
 
-An earlier serial Pong run reached a six-game mean of 19 at 281,341 environment decisions. We use that checkpoint for search timing. We also compare three runs trained from scratch and evaluate their final checkpoints on held-out seeds. All modes use 25 visits for collection and 50 for evaluation.
+The Pong example measures search time at fixed weights and evaluates final checkpoints from runs trained from scratch. All modes use 25 visits for collection and 50 for evaluation.
 
 ## Related Work
 
@@ -18,7 +18,7 @@ Chaslot et al. distinguish three approaches by where parallel work starts and wh
 
 **WU-UCT** includes outstanding simulations in its exploration counts, which corresponds to the pending visits below. **Batch MCTS** groups model predictions for multiple nodes, manages predictions separately from tree statistics, and discusses selection heuristics such as Virtual Mean. [WU-UCT](https://arxiv.org/abs/1810.11755) · [Batch MCTS](https://arxiv.org/abs/2104.04278) · [Analysis of parallel search error](https://arxiv.org/abs/2006.08785)
 
-Lc0 uses spare capacity in a batch to prefetch predictions. Mctx applies `vmap` across independent roots. Related work explores adaptive batch sizes, GPU tree search, and particle-based methods. [Lc0](https://github.com/LeelaChessZero/lc0/blob/master/src/search/classic/search.cc) · [Mctx](https://github.com/google-deepmind/mctx/blob/main/mctx/_src/search.py) · [Adaptive parallelism](https://arxiv.org/abs/2310.05313) · [MCTS-NC](https://doi.org/10.1016/j.softx.2025.102139) · [Particle MCTS](https://arxiv.org/abs/2605.08982) · [LightZero #285](https://github.com/opendilab/LightZero/issues/285)
+Lc0 uses spare capacity in a batch to prefetch predictions. Mctx applies `vmap` across independent roots. [Lc0](https://github.com/LeelaChessZero/lc0/blob/master/src/search/classic/search.cc) · [Mctx](https://github.com/google-deepmind/mctx/blob/main/mctx/_src/search.py)
 
 ## Implementation
 
@@ -32,7 +32,7 @@ At width 3, PUCT still selects one edge at a time. In the diagram, a cache miss 
 
 ### Batched leaf selection in a shared tree
 
-This is a **synchronous batched form of TreeP**. Each round selects several unexpanded leaves in a shared tree. The leaves can have different parents and depths. Width 4, called `leaves4` in experiment logs, selects `min(4, remaining visits, available leaves)` leaves per tree per round. With 25 visits and enough leaves each round, that gives six rounds of four and a final round of one.
+This is a **synchronous batched form of TreeP**. Each round selects several unexpanded leaves in a shared tree. The leaves can have different parents and depths. Width 4 selects `min(4, remaining visits, available leaves)` leaves per tree per round. With 25 visits and enough leaves each round, that gives six rounds of four and a final round of one.
 
 Selecting `s → A → L1` reserves a pending visit along the path, and subsequent selections in the same round skip `L1`. If `A` has five completed visits, the root uses `5 + 1 = 6` visits in the PUCT exploration term for `A`. Values and their normalization use completed backups. The next selection can follow `A` to `L3` or `B` to `L2`. Selection backtracks when a branch runs out of available leaves. [C++ selection and backup](https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/mcts/ctree/ctree_muzero/lib/cnode.cpp)
 
@@ -57,26 +57,24 @@ We replayed the same ALE actions with the same GPU and the 281,341-step checkpoi
 </tbody>
 </table>
 
-Sibling prefetch at width 3 matched serial search on 384/384 top actions and 382/384 root visit distributions at both budgets. Batched leaf selection at width 4 matched 333/384 and 362/384 top actions at 25 and 50 visits, respectively. Collection also adds root noise and uses a clock-seeded random tie-breaker.
+Sibling prefetch at width 3 matched serial search on 384/384 top actions and 382/384 root visit distributions at both budgets. Batched leaf selection at width 4 matched 333/384 and 362/384 top actions at 25 and 50 visits, respectively.
 
-In full games on separate seeds 912031–912036 with the same weights, serial, prefetch at width 3, and batched leaf selection at width 4 averaged **19.00, 19.00, and 18.17**. All games finished before the time limit. Paired timings showed a per-decision search speedup of 3.70× for prefetch and 4.64× for batched leaf selection. Prefetch matched all six serial game scores and the complete action hashes of four games.
+In full games on separate seeds 912031–912036 with the same weights, serial, prefetch at width 3, and batched leaf selection at width 4 averaged **19.00, 19.00, and 18.17**. All games finished before the time limit. Paired timings on these games showed a per-decision search speedup of 3.70× for prefetch and 4.64× for batched leaf selection.
 
 ### Training from scratch and held-out evaluation
 
-As of 2026-12-07, all three runs trained from scratch with seed 0. Evaluation recorded raw scores over six full games about every 20k decisions, with a 12,000-decision limit per game. Training stopped when the evaluation mean reached 19 or the run reached a budget of 400k decisions. The budget check runs at collection batch boundaries.
+The three runs trained from scratch with seed 0 and a budget of 400k decisions, with an early exit at a six-game mean score of 19. Evaluations recorded six raw full-game scores about every 20k decisions, with a cap of 12,000 decisions per game. The budget check runs at collection batch boundaries.
 
 <table class="docutils">
 <thead>
-<tr><th scope="col">Training search</th><th scope="col">First mean ≥15</th><th scope="col">First mean ≥19</th><th scope="col">Final steps</th><th scope="col">Final six-game mean</th></tr>
+<tr><th scope="col">Training search</th><th scope="col">Final steps</th><th scope="col">Final six-game mean</th></tr>
 </thead>
 <tbody>
-<tr><td>Serial</td><td>201,551</td><td>—</td><td>401,518</td><td>15.67</td></tr>
-<tr><td>Sibling prefetch, width 3</td><td>260,083</td><td>340,068</td><td>340,068</td><td>19.83</td></tr>
-<tr><td>Batched leaf selection, width 4</td><td>121,251</td><td>121,251</td><td>121,251</td><td>19.00</td></tr>
+<tr><td>Serial</td><td>401,518</td><td>15.67</td></tr>
+<tr><td>Sibling prefetch, width 3</td><td>340,068</td><td>19.83</td></tr>
+<tr><td>Batched leaf selection, width 4</td><td>121,251</td><td>19.00</td></tr>
 </tbody>
 </table>
-
-Across the shared evaluation points at 80k, 100k, and 120k, the serial, prefetch, and batched leaf runs averaged 5.44, 10.44, and 10.00. Prefetch averaged 9.50 at the 200k, 220k, and 240k evaluations. The serial rerun peaked at 18.33. Comparing the number of steps to a mean of 19 requires the serial run to reach that threshold as well.
 
 We evaluated each final checkpoint on the same six held-out seeds 284031–284036, with 50 visits per decision. Parentheses show how many games reached the time limit.
 
@@ -91,7 +89,7 @@ We evaluated each final checkpoint on the same six held-out seeds 284031–28403
 </tbody>
 </table>
 
-When evaluated with their training search modes, the two batched runs differed from serial by +2.83 and −0.67 points, within the preset 3-point tolerance. Batched leaf selection at width 4 played one game to the cap, recording a raw score of −1. Serial search with the same weights scored 19 on that seed. Report the search mode and number of time-limited games alongside the scores.
+The same weights can score differently with a different search mode. To compare checkpoints, use the same evaluation search settings, seeds, and time limit, and record how many games reach that limit.
 
 ## Reproduction
 
