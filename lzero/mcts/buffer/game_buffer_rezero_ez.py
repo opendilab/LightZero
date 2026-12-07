@@ -189,12 +189,11 @@ class ReZeroEZGameBuffer(EfficientZeroGameBuffer, ReZeroMZGameBuffer):
             _, value_prefix_pool, policy_logits_pool, latent_state_roots, reward_hidden_state_roots = concat_output(
                 network_output, data_type='efficientzero'
             )
-            value_prefix_pool = value_prefix_pool.squeeze().tolist()
+            value_prefix_pool = value_prefix_pool.reshape(-1).tolist()
             policy_logits_pool = policy_logits_pool.tolist()
             noises = [
-                np.random.dirichlet([self._cfg.root_dirichlet_alpha] * self._cfg.model.action_space_size).astype(
-                    np.float32).tolist()
-                for _ in range(transition_batch_size)
+                np.random.dirichlet([self._cfg.root_dirichlet_alpha] * len(actions)).astype(np.float32).tolist()
+                for actions in legal_actions
             ]
 
             if self._cfg.mcts_ctree:
@@ -218,7 +217,7 @@ class ReZeroEZGameBuffer(EfficientZeroGameBuffer, ReZeroMZGameBuffer):
 
                 if self._cfg.reuse_search:
                     for iter in range(unroll_steps + 1):
-                        iter_batch_size = transition_batch_size / (unroll_steps + 1)
+                        iter_batch_size = game_segment_batch_size
                         roots = MCTSCtree.roots(iter_batch_size, legal_actions_by_iter[iter])
                         if self._cfg.reanalyze_noise:
                             roots.prepare(self._cfg.root_noise_weight, noises_by_iter[iter],
@@ -244,7 +243,7 @@ class ReZeroEZGameBuffer(EfficientZeroGameBuffer, ReZeroMZGameBuffer):
                                                                                      to_play_by_iter[iter],
                                                                                      true_action_list=
                                                                                      true_action_by_iter[iter],
-                                                                                     reuse_value_list=iter_values)
+                                                                                               reuse_value_list=temp_values[-1])
                             temp_search_time += self._reuse_search_timer.value
                             temp_length += length
                             temp_infer += average_infer
@@ -256,7 +255,7 @@ class ReZeroEZGameBuffer(EfficientZeroGameBuffer, ReZeroMZGameBuffer):
 
                 else:
                     for iter in range(unroll_steps + 1):
-                        iter_batch_size = transition_batch_size / (unroll_steps + 1)
+                        iter_batch_size = game_segment_batch_size
                         roots = MCTSCtree.roots(iter_batch_size, legal_actions_by_iter[iter])
                         if self._cfg.reanalyze_noise:
                             roots.prepare(self._cfg.root_noise_weight, noises_by_iter[iter],
@@ -287,7 +286,6 @@ class ReZeroEZGameBuffer(EfficientZeroGameBuffer, ReZeroMZGameBuffer):
                     self.active_root_num += (temp_length / unroll_steps)
                     self.average_infer += (temp_infer / unroll_steps)
 
-                roots_legal_actions_list = legal_actions
                 temp_values.reverse()
                 temp_distributions.reverse()
                 roots_values = []
@@ -295,38 +293,9 @@ class ReZeroEZGameBuffer(EfficientZeroGameBuffer, ReZeroMZGameBuffer):
                 [roots_values.extend(column) for column in zip(*temp_values)]
                 [roots_distributions.extend(column) for column in zip(*temp_distributions)]
 
-                policy_index = 0
-                for state_index, child_visit, root_value in zip(pos_in_game_segment_list, child_visits, root_values):
-                    target_policies = []
-
-                    for current_index in range(state_index, state_index + unroll_steps + 1):
-                        distributions = roots_distributions[policy_index]
-                        searched_value = roots_values[policy_index]
-
-                        if policy_mask[policy_index] == 0:
-                            target_policies.append([0 for _ in range(self._cfg.model.action_space_size)])
-                        else:
-                            if distributions is None:
-                                target_policies.append(list(
-                                    np.ones(self._cfg.model.action_space_size) / self._cfg.model.action_space_size))
-                            else:
-                                sim_num = sum(distributions)
-                                child_visit[current_index] = [visit_count / sim_num for visit_count in distributions]
-                                root_value[current_index] = searched_value
-                                if self._cfg.action_type == 'fixed_action_space':
-                                    sum_visits = sum(distributions)
-                                    policy = [visit_count / sum_visits for visit_count in distributions]
-                                    target_policies.append(policy)
-                                else:
-                                    policy_tmp = [0 for _ in range(self._cfg.model.action_space_size)]
-                                    sum_visits = sum(distributions)
-                                    policy = [visit_count / sum_visits for visit_count in distributions]
-                                    for index, legal_action in enumerate(roots_legal_actions_list[policy_index]):
-                                        policy_tmp[legal_action] = policy[index]
-                                    target_policies.append(policy_tmp)
-
-                        policy_index += 1
-
-                    batch_target_policies_re.append(target_policies)
+                batch_target_policies_re = self._update_reanalyzed_policy_targets(
+                    pos_in_game_segment_list, child_visits, root_values, policy_mask,
+                    roots_distributions, roots_values, legal_actions, unroll_steps,
+                )
 
         return np.array(batch_target_policies_re)

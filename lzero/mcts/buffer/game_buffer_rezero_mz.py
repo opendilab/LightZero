@@ -255,12 +255,11 @@ class ReZeroMZGameBuffer(MuZeroGameBuffer):
                 network_output.append(m_output)
 
             _, reward_pool, policy_logits_pool, latent_state_roots = concat_output(network_output, data_type='muzero')
-            reward_pool = reward_pool.squeeze().tolist()
+            reward_pool = reward_pool.reshape(-1).tolist()
             policy_logits_pool = policy_logits_pool.tolist()
             noises = [
-                np.random.dirichlet([self._cfg.root_dirichlet_alpha] * self._cfg.model.action_space_size).astype(
-                    np.float32).tolist()
-                for _ in range(transition_batch_size)
+                np.random.dirichlet([self._cfg.root_dirichlet_alpha] * len(actions)).astype(np.float32).tolist()
+                for actions in legal_actions
             ]
 
             if self._cfg.mcts_ctree:
@@ -278,7 +277,7 @@ class ReZeroMZGameBuffer(MuZeroGameBuffer):
 
                 if self._cfg.reuse_search:
                     for iter in range(unroll_steps + 1):
-                        iter_batch_size = transition_batch_size / (unroll_steps + 1)
+                        iter_batch_size = game_segment_batch_size
                         roots = MCTSCtree.roots(iter_batch_size, legal_actions_by_iter[iter])
 
                         if self._cfg.reanalyze_noise:
@@ -305,7 +304,7 @@ class ReZeroMZGameBuffer(MuZeroGameBuffer):
                                 # ===================== Core implementation of ReZero: search_with_reuse =====================
                                 length, average_infer = mcts_ctree.search_with_reuse(
                                     roots, model, latent_state_roots_by_iter[iter], to_play_by_iter[iter],
-                                    true_action_list=true_action_by_iter[iter], reuse_value_list=iter_values
+                                    true_action_list=true_action_by_iter[iter], reuse_value_list=temp_values[-1]
                                 )
                             temp_search_time += self._reuse_search_timer.value
                             temp_length += length
@@ -317,7 +316,7 @@ class ReZeroMZGameBuffer(MuZeroGameBuffer):
                         temp_distributions.append(iter_distributions)
                 else:
                     for iter in range(unroll_steps + 1):
-                        iter_batch_size = transition_batch_size / (unroll_steps + 1)
+                        iter_batch_size = game_segment_batch_size
                         roots = MCTSCtree.roots(iter_batch_size, legal_actions_by_iter[iter])
 
                         if self._cfg.reanalyze_noise:
@@ -353,52 +352,58 @@ class ReZeroMZGameBuffer(MuZeroGameBuffer):
                     self.active_root_num += (temp_length / unroll_steps)
                     self.average_infer += (temp_infer / unroll_steps)
 
-                roots_legal_actions_list = legal_actions
                 temp_values.reverse()
                 temp_distributions.reverse()
                 roots_values, roots_distributions = [], []
                 [roots_values.extend(column) for column in zip(*temp_values)]
                 [roots_distributions.extend(column) for column in zip(*temp_distributions)]
 
-                policy_index = 0
-                for state_index, child_visit, root_value in zip(pos_in_game_segment_list, child_visits, root_values):
-                    target_policies = []
-
-                    for current_index in range(state_index, state_index + unroll_steps + 1):
-                        distributions = roots_distributions[policy_index]
-                        searched_value = roots_values[policy_index]
-
-                        if policy_mask[policy_index] == 0:
-                            target_policies.append([0 for _ in range(self._cfg.model.action_space_size)])
-                        else:
-                            if distributions is None:
-                                target_policies.append(
-                                    list(np.ones(self._cfg.model.action_space_size) / self._cfg.model.action_space_size)
-                                )
-                            else:
-                                # ===================== Update the data in buffer =====================
-                                # After the reanalysis search, new target policies and root values are obtained.
-                                # These target policies and root values are stored in the game segment, specifically in the ``child_visit_segment`` and ``root_value_segment``.
-                                # We replace the data at the corresponding locations with the latest search results to maintain the most up-to-date targets.
-                                sim_num = sum(distributions)
-                                child_visit[current_index] = [visit_count / sim_num for visit_count in distributions]
-                                root_value[current_index] = searched_value
-
-                                if self._cfg.action_type == 'fixed_action_space':
-                                    sum_visits = sum(distributions)
-                                    policy = [visit_count / sum_visits for visit_count in distributions]
-                                    target_policies.append(policy)
-                                else:
-                                    policy_tmp = [0 for _ in range(self._cfg.model.action_space_size)]
-                                    sum_visits = sum(distributions)
-                                    policy = [visit_count / sum_visits for visit_count in distributions]
-                                    for index, legal_action in enumerate(roots_legal_actions_list[policy_index]):
-                                        policy_tmp[legal_action] = policy[index]
-                                    target_policies.append(policy_tmp)
-
-                        policy_index += 1
-
-                    batch_target_policies_re.append(target_policies)
+                batch_target_policies_re = self._update_reanalyzed_policy_targets(
+                    pos_in_game_segment_list, child_visits, root_values, policy_mask,
+                    roots_distributions, roots_values, legal_actions, unroll_steps,
+                )
 
         return np.array(batch_target_policies_re)
 
+
+
+    def _update_reanalyzed_policy_targets(
+            self, positions, child_visits, root_values, policy_mask, distributions, values, legal_actions, unroll_steps
+    ):
+        """Keep replay visits in legal-action order and return dense training targets."""
+        action_count = self._cfg.model.action_space_size
+        varied = self._cfg.action_type == 'varied_action_space'
+        targets = []
+        row = 0
+        for start, cached_visits, cached_values in zip(positions, child_visits, root_values):
+            segment_targets = []
+            for index in range(start, start + unroll_steps + 1):
+                if not policy_mask[row]:
+                    segment_targets.append([0.0] * action_count)
+                    row += 1
+                    continue
+
+                actions = legal_actions[row]
+                expected_count = len(actions) if varied else action_count
+                raw_visits = distributions[row]
+                visit_sum = sum(raw_visits) if raw_visits is not None else 0
+                if visit_sum > 0:
+                    policy = [count / visit_sum for count in raw_visits]
+                    cached_visits[index] = policy
+                    cached_values[index] = values[row]
+                else:
+                    policy = cached_visits[index]
+                    if len(policy) != expected_count or not any(policy):
+                        if expected_count == 0:
+                            raise ValueError('A valid policy target requires a legal action.')
+                        policy = [1.0 / expected_count] * expected_count
+
+                if varied:
+                    dense = [0.0] * action_count
+                    self._assign_target_policy_for_legal_actions(dense, policy, actions)
+                    segment_targets.append(dense)
+                else:
+                    segment_targets.append(policy)
+                row += 1
+            targets.append(segment_targets)
+        return targets
