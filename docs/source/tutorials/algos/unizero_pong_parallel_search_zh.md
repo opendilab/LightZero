@@ -4,7 +4,7 @@ UniZero 为每次环境决策建一棵搜索树。串行搜索每次沿 PUCT 走
 
 ## 预订不同叶子与合批推理
 
-树中尚未扩展的子节点就是这里的**叶子**。每个叶子对应一条待预测的边，输入是父节点的历史 token 和走到该子节点的动作。`leaves4` 表示每棵树每轮可以预订最多四个不同叶子。叶子可以来自不同父节点或深度。如果只剩两次访问预算，或者当前只有两个可用叶子，本轮就处理这两个。 [选叶与批次提交](https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/mcts/tree_search/unizero_batched_search.py)
+树中尚未扩展的子节点就是这里的**叶子**。每个叶子对应一条待预测的边，输入是父节点的历史 token 和走到该子节点的动作。叶子可以来自不同父节点或深度。`leaves4` 每棵树每轮的选叶数为 `min(4, 剩余访问数, 可用叶子数)`。以 25 次访问为例，如果每轮都有足够的叶子，前六轮各选四个，第七轮选一个。 [选叶与批次提交](https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/mcts/tree_search/unizero_batched_search.py)
 
 ![同父预取选中 A1 并缓存 A2、A3 的预测。并发选叶预订 L1 到 L4，推理后分别回传。](figures/unizero_tree_search_batches.svg)
 
@@ -72,7 +72,7 @@ python -m zoo.atari.config.atari_unizero_config --env ALE/Pong-v5 --seed 0 --mct
 </tbody>
 </table>
 
-在 80k、100k、120k 三个共同评估点，串行、预取和并发的窗口均分分别为 5.44、10.44、10.00。预取组随后在 180–240k 窗口回落至 9.50。串行全程最高为 18.33。
+在 80k、100k、120k 三个共同评估点，串行、预取和并发的窗口均分分别为 5.44、10.44、10.00。预取组在 200k、220k、240k 三个评估点的均分为 9.50。串行全程最高为 18.33。
 
 用终点 checkpoint 在同一组留出种子 284031–284036 上各评六局，搜索预算均为 50。括号为触及单局上限的局数。
 
@@ -95,22 +95,27 @@ python -m zoo.atari.config.atari_unizero_config --env ALE/Pong-v5 --seed 0 --mct
 
 ## 复现比较
 
-将 `RUN_DIR` 和 `CHECKPOINT` 设为训练输出目录和断点路径。以下命令在同一卡上计时 68 批中的后 64 批。串行先记录实际应用到 ALE 的动作，各模式再按同一轨迹做完整搜索。计时覆盖选边、推理、传输和回传。也可使用同一工具比较其他 Atari 游戏。[基准脚本](https://github.com/opendilab/LightZero/blob/v0.3.0/zoo/atari/benchmarks/unizero_search.py)
+将 `RUN_DIR` 和 `CHECKPOINT` 设为训练输出目录和断点路径，并在同一张 GPU 上运行以下命令。串行先记录实际应用到 ALE 的动作，各模式再按同一轨迹搜索。每次运行前 4 批用于热身，后 64 批计入 `tree_seconds`，覆盖选边、推理、传输和回传。表中的每种设置交错运行两次，取两次 `tree_seconds` 的中位数。[基准脚本](https://github.com/opendilab/LightZero/blob/v0.3.0/zoo/atari/benchmarks/unizero_search.py)
 
 ```bash
-for visits in 25 50; do
-    python -m zoo.atari.benchmarks.unizero_search \
-        --config "$RUN_DIR/total_config.py" --checkpoint "$CHECKPOINT" \
-        --simulations "$visits" --seed 733001 --max-batches 68 --record-actions \
-        --output "pong-serial-$visits.json"
-    for mode in '--width 3' '--leaf-width 2' '--leaf-width 3' '--leaf-width 4'; do
-        read -r option width <<< "$mode"
-        python -m zoo.atari.benchmarks.unizero_search \
-            --config "$RUN_DIR/total_config.py" --checkpoint "$CHECKPOINT" "$option" "$width" \
-            --simulations "$visits" --seed 733001 --max-batches 68 \
-            --replay-actions "pong-serial-$visits.json" --output "pong${option}-$width-$visits.json"
+(
+    set -e
+    search_args=(--config "$RUN_DIR/total_config.py" --checkpoint "$CHECKPOINT"
+                 --device cuda --seed 733001 --max-batches 68 --warmup 4)
+    for visits in 25 50; do
+        trace="pong-serial-$visits.json"
+        python -m zoo.atari.benchmarks.unizero_search "${search_args[@]}" \
+            --simulations "$visits" --record-actions --output "$trace"
+
+        for mode in 'siblings3 --width 3' 'leaves2 --leaf-width 2' \
+                    'leaves3 --leaf-width 3' 'leaves4 --leaf-width 4'; do
+            read -r name option width <<< "$mode"
+            python -m zoo.atari.benchmarks.unizero_search "${search_args[@]}" \
+                --simulations "$visits" "$option" "$width" \
+                --replay-actions "$trace" --output "pong-$name-$visits.json"
+        done
     done
-done
+)
 ```
 
 以下留出评估让策略自行选择动作，按局输出原分、决策数与时间截断标志。比较其他模式时使用同一断点和种子，指定对应的 `--width` 或 `--leaf-width`。

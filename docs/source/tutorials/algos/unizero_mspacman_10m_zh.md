@@ -57,7 +57,7 @@ MsPacman 的 `control` 与 `history` 对照使用同一版本。两组都有采�
 - **`history_td5_fast_siblings`** 在 `fast` 上启用 `--mcts-sibling-batch-size 3`。一次选中一条边，并顺手预测同父节点下最多两条候选边。选中的边立即回传，其余预测留在缓存，等 PUCT 真正选中对应边时再用。
 - **`leaves4`** 使用 `--mcts-leaf-batch-size 4`。同一棵树先选出最多四个不同叶子，并暂记沿途访问，再把父节点历史和动作合成批次推理。推理完成后，每个入批叶子都回传一次。采集 25 次、评估 50 次的总预算保持不变。[两种流程的树图与实现](unizero_pong_parallel_search_zh.md)
 
-原 `history`、`fast` 串行和 `fast_siblings` 到 500k 评估分别用时 **23.8、20.2、17.0 h**，含采集、更新、评估和保存。普通 `history` 的采集和评估分别占 4.99 h 和 0.73 h。保留激活减少学习端耗时，搜索合批减少采集和评估中的树搜索耗时。
+从 0 步评估到 500k 评估，`history`、串行 `fast` 和 `fast_siblings` 分别用时 **23.8、20.2、17.0 h**，含采集、更新、期间评估和保存。普通 `history` 的采集和评估分别占 4.99 h 和 0.73 h。保留激活减少学习端耗时，搜索合批减少采集和评估中的树搜索耗时。
 
 在 200,920 步的同一份 MsPacman 权重上，预取宽度 3 的独立六局均分为 2,105，与串行逐局得分和动作哈希一致，每次决策的树搜索提速 4.02×。下表为并发宽度 4 的固定轨迹短测。各游戏分别在同一张卡上重放对应种子 2261101–2261106 的动作，热身 4 批后计时 192 个决策。串行在候选前后各测一次并取均值。
 
@@ -72,7 +72,7 @@ MsPacman 的 `control` 与 `history` 对照使用同一版本。两组都有采�
 </tbody>
 </table>
 
-三款游戏均核对了每根完整提交 25/50 次访问。Breakout 的短测使用未训练权重，六个种子的前 160 次决策都选了 NOOP。[固定权重测量命令](unizero_pong_parallel_search_zh.md)
+三款游戏均核对了每根完整提交 25/50 次访问。Breakout 的短测使用未训练权重，六个种子的前 160 次决策都选了 NOOP。复现表中的短测时，使用对应游戏的配置与权重，设 `--seed 2261101 --max-batches 36 --warmup 4`，取六个环境各 32 个决策。[固定权重测量命令](unizero_pong_parallel_search_zh.md)
 
 ## 截至 2026-12-07 的训练结果
 
@@ -109,7 +109,7 @@ MsPacman 四组均为训练 seed 0。每 100k 环境决策步评估六局完整�
 
 ## 复现实验与恢复
 
-在仓库根目录运行。串行使用默认宽度 1。并发示例可换成 `ALE/Qbert-v5` 或 `ALE/Breakout-v5`。`--retain-context-activations` 可在 GPU 显存足够时减少 learner 重算。
+在仓库根目录运行。串行使用默认宽度 1。开启 `--retain-context-activations` 可复现 `fast` 的激活保留设置，再加 `--mcts-sibling-batch-size 3` 即为同父预取设置。下例使用并发选叶，可将环境换成 `ALE/Qbert-v5` 或 `ALE/Breakout-v5`。
 
 ```bash
 python setup.py build_ext --inplace
