@@ -6,6 +6,10 @@ requires = [
     "numpy>=1.18.0",
 ]
 
+[tool.pytest.ini_options]
+timeout = 100
+markers = ["unittest", "envtest", "benchmark", "ignore"]
+
 [tool.cibuildwheel]
 skip = ["pp*"] # Do not build for PyPy
 
@@ -17,7 +21,7 @@ archs = ["x86", 'AMD64']
 #]
 #test-command = [
 #    #    "xcopy /e /i \"{project}\\lzero\" lzero",
-#    "copy \"{project}\\pytest.ini\" pytest.ini",
+#    "copy \"{project}\\pyproject.toml\" pyproject.toml",
 #    "pytest lzero -sv -m unittest --log-level=DEBUG",
 #]
 
@@ -29,7 +33,7 @@ archs = ["x86_64", "arm64"] # Build for x86_64 and arm64
 #]
 #test-command = [
 #    #    "cp -rf {project}/lzero lzero",
-#    "cp {project}/pytest.ini pytest.ini",
+#    "cp {project}/pyproject.toml pyproject.toml",
 #    "pytest lzero -sv -m unittest --log-level=DEBUG",
 #]
 
@@ -43,6 +47,6 @@ skip = ["pp* *musllinux*"] # dependencies do not build for musl
 #]
 #test-command = [
 #    #    "cp -rf {project}/lzero lzero",
-#    "cp {project}/pytest.ini pytest.ini",
+#    "cp {project}/pyproject.toml pyproject.toml",
 #    "pytest lzero -sv -m unittest --log-level=DEBUG",
 #]

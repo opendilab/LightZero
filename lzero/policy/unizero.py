@@ -1,6 +1,6 @@
 import copy
 import logging
-from collections import defaultdict
+from collections import defaultdict, deque
 from typing import Any, Dict, List, Tuple, Union
 
 import numpy as np
@@ -18,6 +18,7 @@ from lzero.policy import (DiscreteSupport, InverseScalarTransform,
 from lzero.policy.head_clip_manager import (HeadClipConfig, HeadClipManager,
                                             create_head_clip_manager_from_dict)
 from lzero.policy.muzero import MuZeroPolicy
+from lzero.policy.target_smoothing import scalar_smoothing_eps
 from lzero.policy.utils import initialize_pad_batch
 from torch.nn.utils.convert_parameters import (parameters_to_vector,
                                                vector_to_parameters)
@@ -414,6 +415,22 @@ def augment_unizero_observation_sequence(image_transforms, obs_batch, obs_target
     return augmented[:, :root_channels], augmented[:, root_channels:]
 
 
+def _augment_contextual_replay(image_transforms, obs_batch, obs_target_batch, prefix):
+    """Apply the sampled rollout transform to the observed prefix of each item."""
+    frames, actions, lengths = prefix
+    width = int(lengths.max())
+    rows, columns = np.nonzero(np.arange(width)[None, :] < lengths[:, None])
+    rows = torch.as_tensor(rows, device=obs_batch.device)
+    columns = torch.as_tensor(columns, device=obs_batch.device)
+    padded = obs_batch.new_zeros((obs_batch.shape[0], width, *frames.shape[1:]))
+    padded[rows, columns] = torch.as_tensor(frames, dtype=obs_batch.dtype, device=obs_batch.device)
+    packed_root = torch.cat((obs_batch, padded.flatten(1, 2)), dim=1)
+    roots_and_history, targets = augment_unizero_observation_sequence(image_transforms, packed_root, obs_target_batch)
+    root_channels = obs_batch.shape[1]
+    history = roots_and_history[:, root_channels:].unflatten(1, (width, frames.shape[1]))
+    return roots_and_history[:, :root_channels], targets, (history[rows, columns], actions, lengths)
+
+
 def resolve_eval_cache_env_offset(
         world_model_env_num: int,
         collector_env_num: int,
@@ -586,6 +603,10 @@ class UniZeroPolicy(MuZeroPolicy):
                 # they replay the retained token window when it rolls over.
                 exact_kv_window_reset=False,
                 rebuild_kv_window_from_tokens=False,
+                # Search node identity includes its trajectory even when latents coincide.
+                mcts_cache_by_node=False,
+                replay_context_use_prediction_window=False,
+                checkpoint_learner_context_heads=True,
                 # (int) The number of environments.
                 env_num=8,
                 # (float) The weight of the latent reconstruction loss.
@@ -748,7 +769,12 @@ class UniZeroPolicy(MuZeroPolicy):
         # (int) Number of training steps to decay label smoothing epsilon from start to end
         policy_ls_eps_decay_steps=50000,
         
-        label_smoothing_eps=0.1,  # TODO: For value
+        # Legacy shared scalar-head setting. Uniform smoothing changes the decoded
+        # scalar expectation, but removing it can destabilize value learning.
+        label_smoothing_eps=0.1,
+        scalar_label_smoothing_mode='uniform',
+        reward_label_smoothing_eps=None,
+        value_label_smoothing_eps=None,
 
         # (bool) Whether to use continuous (fixed) label smoothing throughout training
         use_continuous_label_smoothing=False,
@@ -804,6 +830,9 @@ class UniZeroPolicy(MuZeroPolicy):
         battle_mode='play_with_bot_mode',
         # (bool) Whether to monitor extra statistics in tensorboard.
         monitor_extra_statistics=True,
+        learner_replay_context=False,
+        learner_transition_context=False,
+        restore_collect_history=False,
         # (bool) Whether replay-policy reanalysis should seed each MCTS root from the same
         # short observation/action context used online. Opt-in to preserve legacy targets.
         contextual_reanalysis=False,
@@ -837,6 +866,8 @@ class UniZeroPolicy(MuZeroPolicy):
         # However, for some environments with a fixed episode length, to ensure the accuracy of Q-value calculations,
         # we should set it to True to avoid the influence of the done flag.
         ignore_done=False,
+        # Train fixed-action segment roots with observed TD lookahead or a known terminal boundary.
+        replay_boundary_targets=False,
         # (int) How many updates(iterations) to train after collector's one collection.
         # Bigger "update_per_collect" means bigger off-policy.
         # collect data -> update policy-> collect data -> ...
@@ -873,10 +904,18 @@ class UniZeroPolicy(MuZeroPolicy):
         num_segments=8,
         # (int) the number of simulations in MCTS for renalyze.
         num_simulations=50,
+        # Predict up to this many legal siblings together. One preserves the serial backend.
+        mcts_sibling_batch_size=1,
+        # Select up to this many distinct leaves per root before inference and backup.
+        mcts_leaf_batch_size=1,
         # (int) The number of simulations in MCTS for the collect phase.
         collect_num_simulations=25,
         # (int) The number of simulations in MCTS for the eval phase.
         eval_num_simulations=50,
+        # (bool) Preserve historical deterministic tree ties by default.
+        # False uses MuZero's stochastic tree ties; the final action remains
+        # greedy and evaluation still has no root Dirichlet noise.
+        eval_mcts_deterministic=True,
         # (float) Discount factor (gamma) for returns.
         discount_factor=0.997,
         # (int) The number of steps for calculating target q_value.
@@ -1079,6 +1118,9 @@ class UniZeroPolicy(MuZeroPolicy):
         Overview:
             Learn mode init method. Called by ``self.__init__``. Initialize the learn model, optimizer and MCTS utils.
         """
+        self._reward_label_smoothing_eps = scalar_smoothing_eps(self._cfg, 'reward')
+        self._value_label_smoothing_eps = scalar_smoothing_eps(self._cfg, 'value')
+        self._scalar_label_smoothing_mode = self._cfg.get('scalar_label_smoothing_mode', 'uniform')
         if self._cfg.optim_type == 'SGD':
             # Configure SGD optimizer
             self._optimizer_world_model = torch.optim.SGD(
@@ -1152,8 +1194,10 @@ class UniZeroPolicy(MuZeroPolicy):
             )
         self.value_support = DiscreteSupport(*self._cfg.model.value_support_range, self._cfg.device)
         self.reward_support = DiscreteSupport(*self._cfg.model.reward_support_range, self._cfg.device)
-        self.value_inverse_scalar_transform_handle = InverseScalarTransform(self.value_support, self._cfg.model.categorical_distribution)
-        self.reward_inverse_scalar_transform_handle = InverseScalarTransform(self.reward_support, self._cfg.model.categorical_distribution)
+        self.value_inverse_scalar_transform_handle = InverseScalarTransform(
+            self.value_support, self._cfg.model.categorical_distribution)
+        self.reward_inverse_scalar_transform_handle = InverseScalarTransform(
+            self.reward_support, self._cfg.model.categorical_distribution)
 
         self.intermediate_losses = defaultdict(float)
         self.l2_norm_before = 0.
@@ -1168,21 +1212,7 @@ class UniZeroPolicy(MuZeroPolicy):
         self._latest_training_pipeline_metrics = {}
         self._last_gradient_diagnostic_iter = -1
 
-        if self._cfg.model.model_type == 'conv':
-            # for image-input env
-            self.pad_token_id = -1
-        else:
-            # for text-input env and vector-input env
-            # Retrieve the tokenizer from the encoder module if it exists
-            encoder_tokenizer = getattr(self._model.tokenizer.encoder, 'tokenizer', None)
-
-            # Extract the padding token ID from the tokenizer if available, otherwise use 0 as default. Used in _reset_collect()
-            # The pad_token_id is used to identify padding tokens in sequences, which is essential for:
-            # 1. Masking padded positions during attention computation to prevent them from affecting the output
-            # 2. Properly handling variable-length sequences in batch processing
-            # 3. Distinguishing between actual tokens and padding in loss calculation
-            # Default value 0 is a common convention when no specific padding token is defined
-            self.pad_token_id = encoder_tokenizer.pad_token_id if encoder_tokenizer is not None else 0
+        self.pad_token_id = self._observation_pad_token_id()
 
         if self._cfg.use_wandb:
             # TODO: add the model to wandb
@@ -1306,8 +1336,9 @@ class UniZeroPolicy(MuZeroPolicy):
         self._target_model.eval()
 
         current_batch, target_batch, train_iter = data
-        obs_batch_ori, action_batch,  target_action_batch, mask_batch, indices, weights, make_time, timestep_batch = current_batch
+        obs_batch_ori, action_batch, target_action_batch, mask_batch, indices, weights, make_time, timestep_batch = current_batch[:8]
         target_reward, target_value, target_policy = target_batch
+        decision_prefix = current_batch[8] if self._cfg.get('learner_replay_context', False) else None
 
         # Calculate current epsilon for policy label smoothing
         # ==================== Continuous Label Smoothing ====================
@@ -1332,9 +1363,14 @@ class UniZeroPolicy(MuZeroPolicy):
 
         # Apply augmentations if needed
         if self._cfg.use_augmentation:
-            obs_batch, obs_target_batch = augment_unizero_observation_sequence(
-                self.image_transforms, obs_batch, obs_target_batch
-            )
+            if decision_prefix is not None and decision_prefix[0] is not None:
+                obs_batch, obs_target_batch, decision_prefix = _augment_contextual_replay(
+                    self.image_transforms, obs_batch, obs_target_batch, decision_prefix
+                )
+            else:
+                obs_batch, obs_target_batch = augment_unizero_observation_sequence(
+                    self.image_transforms, obs_batch, obs_target_batch
+                )
 
         # Prepare action batch and convert to torch tensor
         action_batch = torch.from_numpy(action_batch).to(self._cfg.device).unsqueeze(
@@ -1352,11 +1388,21 @@ class UniZeroPolicy(MuZeroPolicy):
         transformed_target_value = scalar_transform(target_value)
 
         # Convert to categorical distributions
-        target_reward_categorical = phi_transform(self.reward_support, transformed_target_reward, label_smoothing_eps= self._cfg.label_smoothing_eps)
-        target_value_categorical = phi_transform(self.value_support, transformed_target_value, label_smoothing_eps=self._cfg.label_smoothing_eps)
+        target_reward_categorical = phi_transform(
+            self.reward_support, transformed_target_reward,
+            label_smoothing_eps=self._reward_label_smoothing_eps,
+            smoothing_mode=self._scalar_label_smoothing_mode,
+        )
+        target_value_categorical = phi_transform(
+            self.value_support, transformed_target_value,
+            label_smoothing_eps=self._value_label_smoothing_eps,
+            smoothing_mode=self._scalar_label_smoothing_mode,
+        )
 
         # Prepare batch for GPT model
         batch_for_gpt = {}
+        if decision_prefix is not None:
+            batch_for_gpt['decision_prefix'] = decision_prefix
         if isinstance(self._cfg.model.observation_shape, int) or len(self._cfg.model.observation_shape) == 1:
             batch_for_gpt['observations'] = torch.cat((obs_batch, obs_target_batch), dim=1).reshape(
                 self._cfg.batch_size, -1, self._cfg.model.observation_shape)
@@ -1370,6 +1416,9 @@ class UniZeroPolicy(MuZeroPolicy):
         batch_for_gpt['rewards'] = target_reward_categorical[:, :-1]
         batch_for_gpt['mask_padding'] = mask_batch == 1.0  # 0 means invalid padding data
         batch_for_gpt['mask_padding'] = batch_for_gpt['mask_padding'][:, :-1]
+        if self._cfg.get('learner_transition_context', False):
+            batch_for_gpt['transition_mask'] = torch.as_tensor(current_batch[9], device=self._cfg.device, dtype=torch.bool)
+            batch_for_gpt['final_observation'] = batch_for_gpt['observations'][:, -1]
         batch_for_gpt['observations'] = batch_for_gpt['observations'][:, :-1]
         batch_for_gpt['ends'] = torch.zeros(batch_for_gpt['mask_padding'].shape, dtype=torch.long,
                                             device=self._cfg.device)
@@ -1956,6 +2005,8 @@ class UniZeroPolicy(MuZeroPolicy):
             'collect/epsilon': self._collect_epsilon,
             'collect/mcts_temperature': self._collect_mcts_temperature,
             'schedule/policy_label_eps': current_policy_label_eps,
+            'schedule/reward_label_eps': self._reward_label_smoothing_eps,
+            'schedule/value_label_eps': self._value_label_smoothing_eps,
         })
         return_log_dict.update(replay_log_dict)
         return_log_dict.update(self._latest_replay_diagnostic_metrics)
@@ -2048,6 +2099,10 @@ class UniZeroPolicy(MuZeroPolicy):
             wandb.log({'learner_step/' + k: v for k, v in return_log_dict.items()}, step=self.env_step)
             wandb.log({"learner_iter_vs_env_step": self.train_iter}, step=self.env_step)
 
+        # DI-engine returns a numerical zero for declared monitor variables that
+        # have no observations. Keep the declaration for monitor construction,
+        # but report only metrics actually produced by this learner update.
+        self._observed_learn_metric_names = set(return_log_dict)
         return return_log_dict
 
     def monitor_weights_and_grads(self, model):
@@ -2059,12 +2114,19 @@ class UniZeroPolicy(MuZeroPolicy):
                       f"Grad mean: {param.grad.mean():.4f} | "
                       f"Grad std: {param.grad.std():.4f}")
 
+    def _observation_pad_token_id(self) -> int:
+        if self._cfg.model.model_type == 'conv':
+            return -1
+        tokenizer = getattr(self._model.tokenizer.encoder, 'tokenizer', None)
+        return tokenizer.pad_token_id if tokenizer is not None else 0
+
     def _init_collect(self) -> None:
         """
         Overview:
             Collect mode init method. Called by ``self.__init__``. Initialize the collect model and MCTS utils.
         """
         self._collect_model = self._model
+        self.pad_token_id = self._observation_pad_token_id()
         # Create a configuration copy for collect MCTS and set specific simulation count
         mcts_collect_cfg = copy.deepcopy(self._cfg)
         mcts_collect_cfg.num_simulations = self._cfg.collect_num_simulations
@@ -2076,6 +2138,10 @@ class UniZeroPolicy(MuZeroPolicy):
         self._collect_mcts_temperature = 1.
         self._collect_epsilon = 0.0
         self.collector_env_num = self._cfg.collector_env_num
+        if getattr(self._cfg, 'restore_collect_history', False):
+            length = (self._collect_model.world_model.context_length - 2) // 2
+            self._collect_history = [deque(maxlen=length) for _ in range(self.collector_env_num)]
+            self._collect_history_dirty = set()
         if self._cfg.model.model_type == 'conv':
             self.last_batch_obs_collect = torch.zeros([self.collector_env_num, self._cfg.model.observation_shape[0], 64, 64]).to(self._cfg.device)
             self.last_batch_action_collect = [-1 for i in range(self.collector_env_num)]
@@ -2177,12 +2243,24 @@ class UniZeroPolicy(MuZeroPolicy):
             last_obs_batch, last_action_batch = self._select_last_infer_inputs(
                 self.last_batch_obs_collect, self.last_batch_action_collect, ready_env_id, self.collector_env_num
             )
+            pending = getattr(self, '_collect_history_dirty', set()).intersection(ready_env_id)
+            if pending:
+                wm = self._collect_model.world_model
+                # Root keys depend on exact encoder bytes, including batch-dependent
+                # roundoff. Use the same input batch as the immediately following lookup.
+                last_latents = wm.tokenizer.encode_to_obs_embeddings(last_obs_batch)
+                for slot, eid in enumerate(ready_env_id):
+                    if eid in pending:
+                        history = self._collect_history[eid]
+                        if history:
+                            wm.restore_observed_root_cache(eid, history, last_latents[slot:slot + 1])
+                        self._collect_history_dirty.discard(eid)
             network_output = self._collect_model.initial_inference(
                 last_obs_batch, last_action_batch, data, timestep, ready_env_id=ready_env_id
             )
             latent_state_roots, reward_roots, pred_values, policy_logits = mz_network_output_unpack(network_output)
 
-            pred_values = self.value_inverse_scalar_transform_handle(pred_values).detach().cpu().numpy()
+            pred_values = self._mcts_collect.value_inverse_scalar_transform_handle(pred_values).detach().cpu().numpy()
             latent_state_roots = latent_state_roots.detach().cpu().numpy()
             policy_logits = policy_logits.detach().cpu().numpy().tolist()
 
@@ -2192,12 +2270,7 @@ class UniZeroPolicy(MuZeroPolicy):
                 np.random.dirichlet([self._cfg.root_dirichlet_alpha] * int(sum(action_mask[j]))
                                     ).astype(np.float32).tolist() for j in range(active_collect_env_num)
             ]
-            if self._cfg.mcts_ctree:
-                # cpp mcts_tree
-                roots = MCTSCtree.roots(active_collect_env_num, legal_actions)
-            else:
-                # python mcts_tree
-                roots = MCTSPtree.roots(active_collect_env_num, legal_actions)
+            roots = MCTSCtree.roots(active_collect_env_num, legal_actions)
 
             roots.prepare(self._cfg.root_noise_weight, noises, reward_roots, policy_logits, to_play)
 
@@ -2261,6 +2334,9 @@ class UniZeroPolicy(MuZeroPolicy):
                 }
                 batch_action.append(action)
 
+            if hasattr(self, '_collect_history'):
+                for slot, eid in enumerate(ready_env_id):
+                    self._collect_history[eid].append((data[slot:slot + 1].detach().clone(), batch_action[slot], int(timestep[slot])))
             self._update_last_infer_inputs(
                 'last_batch_obs_collect', 'last_batch_action_collect',
                 data, batch_action, ready_env_id, self.collector_env_num
@@ -2286,11 +2362,12 @@ class UniZeroPolicy(MuZeroPolicy):
             Evaluate mode init method. Called by ``self.__init__``. Initialize the eval model and MCTS utils.
         """
         self._eval_model = self._model
+        self.pad_token_id = self._observation_pad_token_id()
 
         # Create a configuration copy for eval MCTS and set specific simulation count
         mcts_eval_cfg = copy.deepcopy(self._cfg)
         mcts_eval_cfg.num_simulations = self._cfg.eval_num_simulations
-        mcts_eval_cfg.deterministic = True
+        mcts_eval_cfg.deterministic = getattr(self._cfg, 'eval_mcts_deterministic', True)
 
         if self._cfg.mcts_ctree:
             self._mcts_eval = MCTSCtree(mcts_eval_cfg)
@@ -2301,7 +2378,7 @@ class UniZeroPolicy(MuZeroPolicy):
         self.evaluator_env_num = self._cfg.evaluator_env_num
         self._eval_cache_env_offset = resolve_eval_cache_env_offset(
             self._eval_model.world_model.env_num,
-            self.collector_env_num,
+            self._cfg.collector_env_num,
             self.evaluator_env_num,
             bool(getattr(self._cfg, 'isolate_eval_cache', False)),
         )
@@ -2357,17 +2434,12 @@ class UniZeroPolicy(MuZeroPolicy):
             latent_state_roots, reward_roots, pred_values, policy_logits = mz_network_output_unpack(network_output)
 
             # if not in training, obtain the scalars of the value/reward
-            pred_values = self.value_inverse_scalar_transform_handle(pred_values).detach().cpu().numpy()  # shape（B, 1）
+            pred_values = self._mcts_eval.value_inverse_scalar_transform_handle(pred_values).detach().cpu().numpy()
             latent_state_roots = latent_state_roots.detach().cpu().numpy()
             policy_logits = policy_logits.detach().cpu().numpy().tolist()  # list shape（B, A）
 
             legal_actions = [np.nonzero(action_mask[j])[0].tolist() for j in range(active_eval_env_num)]
-            if self._cfg.mcts_ctree:
-                # cpp mcts_tree
-                roots = MCTSCtree.roots(active_eval_env_num, legal_actions)
-            else:
-                # python mcts_tree
-                roots = MCTSPtree.roots(active_eval_env_num, legal_actions)
+            roots = MCTSCtree.roots(active_eval_env_num, legal_actions)
             roots.prepare_no_noise(reward_roots, policy_logits, to_play)
             next_latent_state_with_env = self._mcts_eval.search(roots, self._eval_model, latent_state_roots, to_play, timestep)
 
@@ -2492,6 +2564,10 @@ class UniZeroPolicy(MuZeroPolicy):
             env_ids_to_reset = None
 
         if reset_init_data:
+            if hasattr(self, '_collect_history'):
+                for eid in range(self.collector_env_num) if env_ids_to_reset is None else env_ids_to_reset:
+                    self._collect_history[eid].clear()
+                    self._collect_history_dirty.discard(eid)
             if env_ids_to_reset is None:
                 self.last_batch_obs_collect = initialize_pad_batch(
                     self._cfg.model.observation_shape,
@@ -2541,6 +2617,8 @@ class UniZeroPolicy(MuZeroPolicy):
         if envs_to_clear:
             world_model = self._collect_model.world_model
             self._clear_env_root_caches(world_model, envs_to_clear, 'Collector interval')
+            if hasattr(self, '_collect_history_dirty'):
+                self._collect_history_dirty.update(envs_to_clear)
             if self._cfg.empty_cuda_cache_on_cache_reset and torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
@@ -2736,6 +2814,8 @@ class UniZeroPolicy(MuZeroPolicy):
 
             # ==================== Training Configuration ====================
             'current_policy_label_eps',
+            'schedule/reward_label_eps',
+            'schedule/value_label_eps',
             'adaptive_alpha',
             'adaptive_target_entropy_ratio',
             'alpha_loss',
@@ -2888,8 +2968,15 @@ class UniZeroPolicy(MuZeroPolicy):
             base_vars + norm_vars + head_clip_vars + enhanced_policy_vars
             + stability_vars + gradient_component_vars + core_metric_vars
         )
+        # Explicit whitelist entries may name measured metrics absent from the
+        # legacy declaration (e.g. loss/obs or schedule/policy_label_eps).
+        if self is not None and hasattr(self, '_cfg'):
+            all_vars += list(getattr(self._cfg, 'tb_metric_filter', {}))
         # Preserve order while removing aliases that already occur in the legacy surface.
         all_vars = list(dict.fromkeys(all_vars))
+        observed = getattr(self, '_observed_learn_metric_names', None)
+        if observed is not None:
+            all_vars = [name for name in all_vars if name in observed]
         if self is None or (
                 not hasattr(self._cfg, 'log_metric') and not hasattr(self._cfg, 'tb_metric_filter')
         ):
@@ -2961,6 +3048,8 @@ class UniZeroPolicy(MuZeroPolicy):
             Overview:
             Clear the caches and precompute positional embedding matrices in the model.
         """
+        if hasattr(self, '_collect_history'):
+            self._collect_history_dirty.update(i for i, history in enumerate(self._collect_history) if history)
         models = []
         for attr in ('_learn_model', '_collect_model', '_eval_model', '_target_model'):
             model = getattr(self, attr, None)

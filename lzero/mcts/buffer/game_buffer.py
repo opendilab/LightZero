@@ -220,7 +220,7 @@ class GameBuffer(ABC, object):
                         # Segment has 0 or 1 actions, can only use position 0
                         pos_in_game_segment = 0
 
-            else:
+            elif not hasattr(game_segment, 'sampleable_root_count'):
                 # For environments with a fixed action space (e.g., Atari),
                 # we can safely sample from the entire game segment range.
                 if pos_in_game_segment >= self._cfg.game_segment_length:
@@ -704,6 +704,18 @@ class GameBuffer(ABC, object):
                 valid_transition_count = len(data)
         return min(valid_transition_count, self._cfg.game_segment_length)
 
+    def _td_bootstrap_state_count(self, segment):
+        """Exclusive upper bound on usable bootstrap state indices."""
+        if (not getattr(self._cfg, 'replay_boundary_targets', False)
+                or getattr(self._cfg, 'action_type', None) != 'fixed_action_space'
+                or not hasattr(segment, 'replay_tail_terminal')
+                or segment.replay_tail_terminal or getattr(self._cfg, 'use_root_value', False)):
+            return len(segment)
+        # N observed transitions can provide N+1 network inputs. The last
+        # one has no outgoing search statistics, but can supply V at a cut.
+        return min(len(segment.action_segment) + 1, len(segment.reward_segment) + 1,
+                   max(0, len(segment.obs_segment) - segment.frame_stack_num + 1))
+
     def _push_game_segment(self, data: Any, meta: Optional[dict] = None) -> None:
         """
         Overview:
@@ -722,15 +734,23 @@ class GameBuffer(ABC, object):
 
         if meta['done']:
             self.num_of_collected_episodes += 1
+        if (self._cfg.get('replay_boundary_targets', False) and self._cfg.action_type == 'fixed_action_space'
+                and hasattr(data, 'replay_tail_terminal')):
+            # A target at t needs the stored state at t+td, unless the actual
+            # episode ends first. Lookahead transitions are never replay roots.
+            valid_len = data_length if data.replay_tail_terminal else min(
+                data_length, max(0, self._td_bootstrap_state_count(data) - self._cfg.td_steps)
+            )
+            data.sampleable_root_count = valid_len
+        elif meta['done']:
             valid_len = data_length
         else:
             valid_len = max(0, data_length - meta['unroll_plus_td_steps'])
             # print(f'valid_len is {valid_len}')
 
         if meta['priorities'] is None:
-            if self.game_segment_buffer:
-                max_prio = self.game_pos_priorities.max() if len(self.game_pos_priorities) > 0 else 1
-            else:
+            max_prio = self.game_pos_priorities.max() if len(self.game_pos_priorities) else 1
+            if max_prio <= 0:
                 max_prio = 1
             
             # if no 'priorities' provided, set the valid part of the new-added game history the max_prio

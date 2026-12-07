@@ -305,7 +305,7 @@ class UniZeroGameBuffer(MuZeroGameBuffer):
 
         # target reward, target value
         batch_rewards, batch_target_values = self._compute_target_reward_value(
-            reward_value_context, policy._target_model, current_batch[2], current_batch[-1]  # current_batch[2] is batch_target_action
+            reward_value_context, policy._target_model, current_batch[2], current_batch[7]
         )
 
         # target policy
@@ -369,7 +369,8 @@ class UniZeroGameBuffer(MuZeroGameBuffer):
 
             # TODO: the child_visits after position <self._cfg.game_segment_length> in the segment (with padded part) may not be updated
             # So the corresponding position should not be used in the training
-            mask_tmp = [1. for i in range(min(len(actions_tmp), self._cfg.game_segment_length - pos_in_game_segment))]
+            root_count = getattr(game, 'sampleable_root_count', self._cfg.game_segment_length)
+            mask_tmp = [1.] * min(len(actions_tmp), root_count - pos_in_game_segment)
             mask_tmp += [0. for _ in range(self._cfg.num_unroll_steps + 1 - len(mask_tmp))]
 
             # pad random action
@@ -412,6 +413,30 @@ class UniZeroGameBuffer(MuZeroGameBuffer):
         current_batch = [obs_list, action_list, bootstrap_action_list, mask_list, batch_index_list, weights_list, make_time_list, timestep_list]
         for i in range(len(current_batch)):
             current_batch[i] = np.asarray(current_batch[i])
+
+        if getattr(self._cfg, 'learner_replay_context', False):
+            history_steps = (self._cfg.model.world_model_cfg.context_length - 2) // 2
+            prefix_obs, prefix_actions, lengths = [], [], []
+            for segment, index in zip(game_segment_list, pos_in_game_segment_list):
+                observations, actions = self._get_segment_context_history(segment, index, history_steps)
+                prefix_obs.extend(observations)
+                prefix_actions.extend(actions)
+                lengths.append(len(actions))
+            prepared = prepare_observation(prefix_obs, self._cfg.model.model_type) if prefix_obs else None
+            current_batch.append((prepared, np.asarray(prefix_actions), np.asarray(lengths)))
+
+        if getattr(self._cfg, 'learner_transition_context', False):
+            if not getattr(self._cfg, 'learner_replay_context', False):
+                raise ValueError('learner_transition_context requires learner_replay_context')
+            horizon = np.arange(self._cfg.num_unroll_steps)
+            transition_masks = []
+            for segment, index in zip(game_segment_list, pos_in_game_segment_list):
+                # A real reward and next image suffice even at an episode end or
+                # a time limit. Never treat duplicated padding as a new transition.
+                real_end = min(self._game_segment_transition_count(segment), len(segment.reward_segment),
+                               len(segment.obs_segment) - segment.frame_stack_num)
+                transition_masks.append(index + horizon < real_end)
+            current_batch.append(np.stack(transition_masks))
 
         total_transitions = self.get_num_of_transitions()
 

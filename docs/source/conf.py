@@ -20,10 +20,6 @@ sys.path.insert(0, os.path.abspath('..'))
 print("sys.path:", sys.path)
 sys.path.insert(0, os.path.abspath('../lzero'))
 
-f = os.popen('make -f diagrams_source.mk')
-for item in f.readlines():
-    print(f)
-print('diagrams is OK')
 # -- Project information -----------------------------------------------------
 
 project = 'LightZero'
@@ -31,9 +27,9 @@ copyright = '2023, OpenDILab Contributors'
 author = 'OpenDILab Contributors'
 
 # The short X.Y version
-version = ''
+version = '0.3'
 # The full version, including alpha/beta/rc tags
-release = '0.1.0'
+release = '0.3.0'
 
 # -- General configuration ---------------------------------------------------
 

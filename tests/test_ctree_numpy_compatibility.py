@@ -1,4 +1,4 @@
-"""Native extension checks, deliberately independent of DI-engine's NumPy < 2 dependency."""
+"""Exercise the native extensions without loading the training stack."""
 import importlib.util
 from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
@@ -70,3 +70,22 @@ def test_muzero_search_with_numpy_inputs():
     assert root_values.shape == (2,)
     assert np.all(np.isfinite(root_values))
     assert np.all(root_values > 0)
+
+
+def test_concurrent_leaves_with_numpy_inputs():
+    tree = _load_extension('ctree_muzero', 'mz_tree')
+    legal_actions = np.array([[0, 2], [1, 2]], dtype=np.int64)
+    roots = tree.Roots(2, legal_actions.tolist())
+    roots.prepare_no_noise([0.0, 0.0], np.zeros((2, 3), dtype=np.float32).tolist(), [-1, -1])
+    stats = tree.MinMaxStatsList(2)
+    batch = tree.LeafBatch(roots, stats, np.full(2, 2, dtype=np.int32).tolist(), 19652, 1.25, 0.997, True)
+    _, rows, actions, distances = batch.requests()
+
+    assert set(zip(rows, actions)) == {(0, 0), (0, 2), (1, 1), (1, 2)}
+    assert distances == [1, 1, 1, 1]
+    slots = np.arange(1, len(rows) + 1, dtype=np.int32)
+    rewards = np.zeros(len(rows), dtype=np.float32)
+    values = np.ones(len(rows), dtype=np.float32)
+    logits = np.zeros((len(rows), 3), dtype=np.float32)
+    batch.commit(slots.tolist(), rewards.tolist(), values.tolist(), logits.tolist())
+    np.testing.assert_array_equal(roots.get_distributions(), [[1, 1], [1, 1]])

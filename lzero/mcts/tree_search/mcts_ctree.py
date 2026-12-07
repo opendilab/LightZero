@@ -40,6 +40,8 @@ class UniZeroMCTSCtree(object):
         env_type='not_board_games',
         # Keep collection tie-breaking stochastic; policy eval overrides this to True.
         deterministic=False,
+        mcts_sibling_batch_size=1,
+        mcts_leaf_batch_size=1,
     )
 
     @classmethod
@@ -58,6 +60,14 @@ class UniZeroMCTSCtree(object):
         default_config = self.default_config()
         default_config.update(cfg)
         self._cfg = default_config
+        for option in ('mcts_sibling_batch_size', 'mcts_leaf_batch_size'):
+            width = self._cfg[option]
+            if isinstance(width, bool) or not isinstance(width, int) or width < 1:
+                raise ValueError(f'{option} must be a positive integer')
+        self._batch_leaves = self._cfg.mcts_leaf_batch_size > 1
+        self._prefetch_siblings = self._cfg.mcts_sibling_batch_size > 1
+        if self._batch_leaves and self._prefetch_siblings:
+            raise ValueError('Choose either mcts_leaf_batch_size or mcts_sibling_batch_size above 1')
         self.value_support = DiscreteSupport(*self._cfg.model.value_support_range, self._cfg.device)
         self.reward_support = DiscreteSupport(*self._cfg.model.reward_support_range, self._cfg.device)
         self.value_inverse_scalar_transform_handle = InverseScalarTransform(self.value_support, self._cfg.model.categorical_distribution)
@@ -97,6 +107,32 @@ class UniZeroMCTSCtree(object):
 
             # preparation some constant
             batch_size = roots.num
+            node_cache = bool(getattr(getattr(model, 'world_model', None), 'mcts_cache_by_node', False))
+            if node_cache:
+                model.world_model.begin_mcts_search()
+
+            if self._prefetch_siblings or self._batch_leaves:
+                if task_id is not None:
+                    raise ValueError('Batched edge inference requires single-task UniZero')
+                if self._batch_leaves and any(player != -1 for player in to_play_batch):
+                    raise ValueError('Batched leaf search requires single-player UniZero')
+                from lzero.mcts.tree_search.unizero_batched_search import BatchedUniZeroSearch
+
+                inference = BatchedUniZeroSearch(
+                    model.world_model, latent_state_roots, self.reward_inverse_scalar_transform_handle,
+                    self.value_inverse_scalar_transform_handle
+                )
+                if self._batch_leaves:
+                    children, self.last_search_depth_mean = inference.search_leaves(roots, self._cfg)
+                else:
+                    children, self.last_search_depth_mean = inference.search_siblings(roots, self._cfg, to_play_batch)
+                self.last_search_batch_stats = dict(
+                    visits=roots.num * self._cfg.num_simulations, prefetch_hits=inference.prefetch_hits,
+                    inference_batches=inference.batches, edges_evaluated=inference.edges_evaluated,
+                    selection_rounds=inference.selection_rounds,
+                    **{f'inference_batches_of_{size}': count for size, count in inference.inference_batch_sizes.items()},
+                )
+                return children
 
             # Store the latent state of each possible action at the MCTS root for each environment.
             first_action_latent_map = {env_id: {} for env_id in range(batch_size)} # {env_id: {action: latent_state}} 
@@ -166,24 +202,27 @@ class UniZeroMCTSCtree(object):
                     )
                 search_depth_sums += search_depth_array
                 search_depth_counts += 1
+                node_kwargs = {'parent_node_ids': list(zip(
+                    latent_state_index_in_search_path, latent_state_index_in_batch
+                ))} if node_cache else {}
                 # print(f'simulation_index:{simulation_index}, search_depth:{search_depth}, latent_state_index_in_search_path:{latent_state_index_in_search_path}')
                 if timestep is None:
                     # for UniZero
                     if task_id is not None:
                         # multi task setting
-                        network_output = model.recurrent_inference(state_action_history, simulation_index, search_depth, task_id=task_id)
+                        network_output = model.recurrent_inference(state_action_history, simulation_index, search_depth, task_id=task_id, **node_kwargs)
                     else:
                         # single task setting
-                        network_output = model.recurrent_inference(state_action_history, simulation_index, search_depth)
+                        network_output = model.recurrent_inference(state_action_history, simulation_index, search_depth, **node_kwargs)
                 else:
                     # for UniZero using RoPE
                     if task_id is not None:
                         # multi task setting
                         # network_output = model.recurrent_inference(state_action_history, simulation_index, search_depth, timestep, task_id=task_id) # TODO: support RoPE
-                        network_output = model.recurrent_inference(state_action_history, simulation_index, search_depth, task_id=task_id)
+                        network_output = model.recurrent_inference(state_action_history, simulation_index, search_depth, task_id=task_id, **node_kwargs)
                     else:
                         # single task setting
-                        network_output = model.recurrent_inference(state_action_history, simulation_index, search_depth, timestep)
+                        network_output = model.recurrent_inference(state_action_history, simulation_index, search_depth, timestep, **node_kwargs)
 
                 network_output.latent_state = to_detach_cpu_numpy(network_output.latent_state)
                 network_output.policy_logits = to_detach_cpu_numpy(network_output.policy_logits)

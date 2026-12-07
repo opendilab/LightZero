@@ -1,17 +1,15 @@
-"""Stable UniZero Atari config: the best recipe from the 2026-08 3M matrix.
+"""Default single-task Atari UniZero recipe with history-conditioned TD(5) targets.
 
-This mirrors the winning ``v3`` arm of the preregistered MsPacman 3M experiment
-matrix (the historical best recipe with ``value_loss_weight=0.5``) with the
-experimental mechanisms (raw-token KV rebuild, open-loop consistency loss,
-contextual value bootstrap) turned off. Those and other ablation/diagnostic
-knobs live in ``atari_unizero_segment_experimental_config.py``, whose defaults
-reproduce the full v3 recipe.
+Training uses episodic lives, unclipped rewards scaled by 0.1 and aligned
+observation-action histories for decisions, transitions and bootstrapping.
+Six episodes are evaluated in original score units. Pong caps each at 12,000 decisions.
 """
 
 from easydict import EasyDict
 
 from zoo.atari.config._atari_unizero_segment_utils import _resolve_grad_clip_mode, _safe_run_name
 from zoo.atari.config.atari_env_action_space_map import atari_env_action_space_map
+from zoo.atari.config._atari_unizero_search import full_context_world_model_config
 
 
 def build_config(
@@ -21,8 +19,12 @@ def build_config(
         use_augmentation=False,
         grad_clip_mode_override=None,
         run_name=None,
+        mcts_sibling_batch_size=1,
+        mcts_leaf_batch_size=1,
+        retain_context_activations=False,
 ):
     action_space_size = atari_env_action_space_map[env_id]
+    is_pong = env_id in ('ALE/Pong-v5', 'PongNoFrameskip-v4')
     use_augmentation = bool(use_augmentation)
     grad_clip_mode = _resolve_grad_clip_mode(use_augmentation, grad_clip_mode_override)
 
@@ -30,18 +32,16 @@ def build_config(
     # begin of the most frequently changed config specified by the user
     # ==============================================================
     collector_env_num = 8
-    # Three deterministic episodes are sufficient for fast iteration; evaluate less
-    # often as well so short validation runs spend their budget on collection/training.
-    evaluator_env_num = 3
-    eval_freq = int(1e4)
+    evaluator_env_num = 6
+    eval_freq = 2000 if is_pong else int(1e4)
     num_segments = 8
     game_segment_length = 200
     num_simulations = 50
     collect_num_simulations = 25
-    max_env_step = int(3e6)
+    max_env_step = int(4e5) if is_pong else 10_000_000
     batch_size = 256
     num_unroll_steps = 10
-    infer_context_length = 5
+    infer_context_length = num_unroll_steps
     num_layers = 2
     replay_ratio = 0.1
     buffer_reanalyze_freq = 2e-10
@@ -58,10 +58,13 @@ def build_config(
     main_config = EasyDict(
         dict(
             env=dict(
-                stop_value=int(1e6),
+                stop_value=19 if is_pong else int(1e6),
                 env_id=env_id,
                 observation_shape=(3, 64, 64),
                 gray_scale=False,
+                collector_episode_life=True,
+                collector_reward_scale=0.1,
+                clip_rewards=False,
                 collector_env_num=collector_env_num,
                 evaluator_env_num=evaluator_env_num,
                 n_evaluator_episode=evaluator_env_num,
@@ -89,7 +92,8 @@ def build_config(
                         policy_entropy_weight=0.005,
                         max_blocks=num_unroll_steps,
                         max_tokens=2 * num_unroll_steps,
-                        context_length=2 * infer_context_length,
+                        **full_context_world_model_config(num_unroll_steps),
+                        checkpoint_learner_context_heads=not retain_context_activations,
                         action_space_size=action_space_size,
                         num_layers=num_layers,
                         num_heads=8,
@@ -105,13 +109,10 @@ def build_config(
                         use_normal_head=True,
                         optim_type='AdamW_mix_lr_wdecay',
                         root_cache_key_round_decimals=0,
-                        # v3 rebuilds the KV window exactly from retained raw tokens; the
-                        # stable config keeps the legacy update path (experimental-only).
-                        # rebuild_kv_window_from_tokens=True,
-                        rebuild_kv_window_from_tokens=False,
-                        # v3 enables the short differentiable MCTS-style latent rollout
-                        # consistency loss; disabled here (experimental-only).
-                        # open_loop_consistency_loss_weight=1.0,
+                        # Auxiliary rollout objectives have no demonstrated joint
+                        # sample/time benefit for these defaults.
+                        open_loop_diagnostic_freq=1000,
+                        open_loop_diagnostic_batch_size=16,
                         open_loop_consistency_loss_weight=0,
                         open_loop_consistency_batch_size=8,
                         open_loop_consistency_horizon=4,
@@ -138,6 +139,16 @@ def build_config(
                 empty_cuda_cache_on_cache_reset=True,
                 num_simulations=num_simulations,
                 collect_num_simulations=collect_num_simulations,
+                mcts_sibling_batch_size=mcts_sibling_batch_size,
+                mcts_leaf_batch_size=mcts_leaf_batch_size,
+                eval_num_simulations=num_simulations,
+                eval_mcts_deterministic=True,
+                td_steps=5,
+                learner_replay_context=True,
+                learner_transition_context=True,
+                restore_collect_history=True,
+                replay_boundary_targets=True,
+                bootstrap_value_context=True,
                 fixed_temperature_value=0.25,
                 obs_loss_weight=10.0,
                 value_loss_weight=0.5,
@@ -146,10 +157,12 @@ def build_config(
                 use_augmentation=use_augmentation,
                 augmentation=['shift', 'intensity'],
                 use_adaptive_entropy_weight=False,
-                # Policy label smoothing disabled; value/reward smoothing is unchanged.
                 policy_ls_eps_start=0.0,
                 policy_ls_eps_end=0.0,
                 label_smoothing_eps=0.1,
+                reward_label_smoothing_eps=None,
+                value_label_smoothing_eps=None,
+                scalar_label_smoothing_mode='uniform',
                 use_continuous_label_smoothing=True,
                 continuous_ls_eps=0.05,
                 monitor_norm_freq=10000,
@@ -162,21 +175,33 @@ def build_config(
                 reanalyze_search_chunk_size=collector_env_num,
                 reanalyze_batch_size=reanalyze_batch_size,
                 reanalyze_partition=reanalyze_partition,
-                # v3 computes TD bootstrap values from the rolling online-planning
-                # history; the stable config uses the training-only sequence context.
-                # bootstrap_value_context=True,
-                bootstrap_value_context=False,
+                use_wandb=False,
+                ignore_checkpoint_save_errors=False,
+                periodic_ckpt_keep_last=2,
+                log_metric=True,
+                tb_log_all=False,
+                tb_metric_filter={name: True for name in (
+                    'loss/total', 'loss/policy', 'loss/value', 'loss/reward', 'simulation/depth_mean',
+                    'reanalyze/count', 'cache/root_hit_rate', 'eval/mean_return', 'analysis/open_loop_exposure_ratio',
+                )},
                 # Environment settings
                 collector_env_num=collector_env_num,
                 evaluator_env_num=evaluator_env_num,
                 eval_freq=eval_freq,
+                eval_interval_envsteps=20_000 if is_pong else 100_000,
+                evaluation_seed=0,
                 replay_buffer_size=int(5e5),
                 # Policy checkpoints omit the replay buffer. Refill a small diverse
                 # on-policy window before updating a resumed mature model.
-                resume_buffer_min_transitions=100000,
+                resume_buffer_min_transitions=10000,
             ),
         )
     )
+
+    if is_pong:
+        # Match the audited evaluation cap so a looping policy cannot consume
+        # the default 108k steps per evaluation episode.
+        main_config.env.eval_max_episode_steps = 12000
 
     create_config = EasyDict(
         dict(
@@ -211,16 +236,23 @@ def build_config(
         bootstrap_tag = 'bootctx' if policy_config.bootstrap_value_context else 'nobootctx'
         priority_tag = 'per' if policy_config.use_priority else 'noper'
         run_name = (
-            f'{game_name}_uz_h{num_unroll_steps}_ctx{infer_context_length}'
+            f'{game_name}_uz_history_td5_h{num_unroll_steps}_ctx{infer_context_length}'
             f'_nlayer{num_layers}_gsl{game_segment_length}_bs{batch_size}'
             f'_rr{replay_ratio:g}_temp{policy_config.fixed_temperature_value:g}'
             f'_obs{policy_config.obs_loss_weight:g}_value{policy_config.value_loss_weight:g}'
+            f'_nodecache{int(world_model_config.mcts_cache_by_node)}_policyls{policy_config.continuous_ls_eps:g}'
             f'_{stab_fix_tag}_{rebuild_kv_tag}_{contextual_reanalysis_tag}'
             f'_reanalyze{policy_config.buffer_reanalyze_freq:g}_{bootstrap_tag}'
             f'_olc{world_model_config.open_loop_consistency_loss_weight:g}'
             f'_{priority_tag}_{augmentation_tag}'
             f'_seed{seed}_{max_env_step / 1e6:g}m'
         )
+        if mcts_sibling_batch_size > 1:
+            run_name += f'_siblings{mcts_sibling_batch_size}'
+        if mcts_leaf_batch_size > 1:
+            run_name += f'_leaves{mcts_leaf_batch_size}'
+        if retain_context_activations:
+            run_name += '_retain-context'
     else:
         run_name = _safe_run_name(run_name)
     main_config.exp_name = (
@@ -236,6 +268,10 @@ def main(
         use_augmentation=False,
         grad_clip_mode_override=None,
         run_name=None,
+        mcts_sibling_batch_size=1,
+        mcts_leaf_batch_size=1,
+        retain_context_activations=False,
+        resume_from=None,
 ):
     main_config, create_config, max_env_step = build_config(
         env_id,
@@ -244,23 +280,33 @@ def main(
         use_augmentation=use_augmentation,
         grad_clip_mode_override=grad_clip_mode_override,
         run_name=run_name,
+        mcts_sibling_batch_size=mcts_sibling_batch_size,
+        mcts_leaf_batch_size=mcts_leaf_batch_size,
+        retain_context_activations=retain_context_activations,
     )
 
     from lzero.entry import train_unizero_segment
     train_unizero_segment(
         [main_config, create_config],
         seed=seed,
-        model_path=main_config.policy.model_path,
+        model_path=resume_from or main_config.policy.model_path,
         max_env_step=max_env_step,
     )
 
 
-if __name__ == '__main__':
+def cli():
     import argparse
 
-    parser = argparse.ArgumentParser(description='Train the stable UniZero Atari baseline or fixed-augmentation recipe.')
+    parser = argparse.ArgumentParser(description='Train single-task Atari UniZero with history-conditioned TD(5).')
     parser.add_argument('--env', type=str, default='ALE/MsPacman-v5', help='Atari environment id.')
     parser.add_argument('--seed', type=int, default=0, help='Random seed.')
+    parser.add_argument('--mcts-sibling-batch-size', type=int, default=1,
+                        help='Maximum legal sibling predictions per parent. One keeps the legacy search.')
+    parser.add_argument('--mcts-leaf-batch-size', type=int, default=1,
+                        help='Maximum distinct leaves selected per root before inference and backup.')
+    parser.add_argument('--retain-context-activations', action='store_true',
+                        help='Use more GPU memory to skip recomputing contextual activations during backpropagation.')
+    parser.add_argument('--resume-from', help='Resume from a learner checkpoint, collecting fresh replay.')
     augmentation_group = parser.add_mutually_exclusive_group()
     augmentation_group.add_argument(
         '--use-augmentation', dest='use_augmentation', action='store_true',
@@ -283,7 +329,7 @@ if __name__ == '__main__':
         '--max-env-step',
         type=int,
         default=None,
-        help='Override the default training budget of 3000000 environment steps.',
+        help='Override the default env-step budget: 400000 for Pong, 10000000 for other games.',
     )
     args = parser.parse_args()
     main(
@@ -293,4 +339,12 @@ if __name__ == '__main__':
         use_augmentation=args.use_augmentation,
         grad_clip_mode_override=args.grad_clip_mode,
         run_name=args.run_name,
+        mcts_sibling_batch_size=args.mcts_sibling_batch_size,
+        mcts_leaf_batch_size=args.mcts_leaf_batch_size,
+        retain_context_activations=args.retain_context_activations,
+        resume_from=args.resume_from,
     )
+
+
+if __name__ == '__main__':
+    cli()
