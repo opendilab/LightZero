@@ -1,5 +1,7 @@
 # UniZero Atari 长训修复与 MsPacman 10M 实验
 
+[English](unizero_mspacman_10m.md)
+
 ## 背景
 
 Pong 的早期 UniZero 串行训练曾在 **281,341 个环境决策步**达到六局均分 19。MsPacman 的 MuZero 在 10M 步预算内，三局评估按百万步窗口汇总后的均分从 **1,260**（0.1–0.9M）逐步升到 **2,721**（4.0–4.9M）。早期 UniZero 的 MsPacman 曲线一度上升，训练数百万步后反复停滞或回落。这里的步数均指环境决策步，每次决策重复四帧。 [Pong 训练与搜索对照](unizero_pong_parallel_search_zh.md)

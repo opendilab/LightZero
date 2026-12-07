@@ -1,5 +1,7 @@
 # UniZero 树搜索并行化（以 Atari Pong 为例）
 
+[English](unizero_pong_parallel_search.md)
+
 ## 背景
 
 UniZero 每次环境决策都要做一轮 MCTS。串行搜索对每次访问依次选边、调用世界模型和回传结果。一张 GPU 可以合批预测多个环境各自选中的边，但同一棵树要等上次回传后才能继续。让一棵树提供更多待推理请求，可以增加每批的推理量，减少小批次调用和 CPU/GPU 同步。 [串行与批量搜索入口](https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/mcts/tree_search/mcts_ctree.py)
