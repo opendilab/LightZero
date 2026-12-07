@@ -54,7 +54,10 @@ def test_warm_start_validates_a_completed_game_and_keeps_the_teacher_policy():
 
 def test_training_writes_metadata_before_the_learner_starts(tmp_path, monkeypatch):
     run = tmp_path / 'experiment'
-    monkeypatch.setattr(sys, 'argv', ['train_bot', 'unizero', '--cpu', '--exp-name', str(run)])
+    monkeypatch.setattr(sys, 'argv', [
+        'train_bot', 'unizero', '--cpu', '--exp-name', str(run), '--unizero-history',
+        '--retain-context-activations', '--mcts-leaf-batch-size', '4', '--td-steps', '361',
+    ])
 
     def train(configs, **kwargs):
         config, _ = configs
@@ -63,6 +66,12 @@ def test_training_writes_metadata_before_the_learner_starts(tmp_path, monkeypatc
         assert spec['game'] == 'go19'
         assert spec['algorithm'] == 'unizero'
         assert spec['model']['observation_shape'] == [17, 19, 19]
+        assert spec['model']['world_model_cfg']['checkpoint_learner_context_heads'] is False
+        assert spec['model']['world_model_cfg']['context_length'] == 2 * config.policy.num_unroll_steps
+        assert config.policy.learner_transition_context is True
+        assert config.policy.replay_boundary_targets is True
+        assert config.policy.mcts_leaf_batch_size == 4
+        assert config.policy.td_steps == 361
 
     monkeypatch.setattr(train_bot, '_trainer', lambda _: train)
     train_bot.main('go19')

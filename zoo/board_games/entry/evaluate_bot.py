@@ -87,14 +87,17 @@ def main(game, env_factory, colors=('red', 'black'), max_plies=500, *, parents=(
     parser.add_argument('--side', choices=(*colors, 'both'), default='both')
     parser.add_argument('--max-plies', type=int, default=max_plies)
     parser.add_argument('--simulations', type=int, default=None)
+    parser.add_argument('--mcts-leaf-batch-size', type=int, default=1, help='concurrent leaves per UniZero tree')
     parser.add_argument('--device', default='cpu')
     args = parser.parse_args()
     if min(args.episodes, args.parallel, args.max_plies) < 1 or min(args.seeds) < 0:
         parser.error('episodes, parallel and max-plies must be positive. Seeds must be non-negative.')
+    if args.mcts_leaf_batch_size < 1 or (args.algorithm != 'unizero' and args.mcts_leaf_batch_size != 1):
+        parser.error('set a positive --mcts-leaf-batch-size for UniZero only')
 
     player = CheckpointPlayer(
         args.algorithm, args.checkpoint, slots=min(args.episodes, args.parallel),
-        simulations=args.simulations, device=args.device, game=game,
+        simulations=args.simulations, mcts_leaf_batch_size=args.mcts_leaf_batch_size, device=args.device, game=game,
     )
     outcomes = []
     by_side = {color: [] for color in colors} if args.side == 'both' else {}

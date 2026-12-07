@@ -10,6 +10,7 @@ from typing import Any, Optional
 from zoo.board_games.training import (
     BOT_LEVELS,
     CHECKPOINT_ALGORITHMS,
+    enable_unizero_history,
     load_game_config,
     read_model_metadata,
     sync_env_counts,
@@ -37,6 +38,9 @@ def _parser(algorithms, default_difficulty: Optional[str], parents) -> argparse.
     parser.add_argument('--max-train-iter', type=int, default=None)
     parser.add_argument('--num-simulations', type=int, default=None)
     parser.add_argument('--eval-simulations', type=int, default=None, help='override UniZero evaluation simulations')
+    parser.add_argument('--unizero-history', action='store_true', help='enable history-conditioned learning and replay')
+    parser.add_argument('--retain-context-activations', action='store_true', help='skip UniZero context-head recomputation')
+    parser.add_argument('--mcts-leaf-batch-size', type=int, default=None, help='number of concurrent leaves per UniZero tree')
     parser.add_argument('--collector-env-num', type=int, default=None)
     parser.add_argument('--evaluator-env-num', type=int, default=None)
     parser.add_argument('--eval-episodes', type=int, default=None)
@@ -46,6 +50,7 @@ def _parser(algorithms, default_difficulty: Optional[str], parents) -> argparse.
     updates.add_argument('--replay-ratio', type=float, help='learner updates per collected transition')
     parser.add_argument('--batch-size', type=int, default=None)
     parser.add_argument('--game-segment-length', type=int, default=None)
+    parser.add_argument('--td-steps', type=int, default=None, help='MuZero or UniZero value target horizon')
     parser.add_argument('--learning-rate', type=float, default=None)
     parser.add_argument('--eval-freq', type=int, default=None)
     parser.add_argument('--eval-interval-envsteps', type=int, default=None, help='UniZero evaluation interval in env steps')
@@ -80,10 +85,17 @@ def main(game: str, default_difficulty: Optional[str] = None, *, parents=()) -> 
     segment_options = (args.eval_simulations, args.eval_interval_envsteps, args.keep_checkpoints)
     if args.algo != 'unizero' and any(value is not None for value in segment_options):
         parser.error('--eval-simulations, --eval-interval-envsteps and --keep-checkpoints apply to UniZero')
+    if args.algo != 'unizero' and (
+        args.unizero_history or args.retain_context_activations or args.mcts_leaf_batch_size is not None
+    ):
+        parser.error('--unizero-history, --retain-context-activations and --mcts-leaf-batch-size apply to UniZero')
+    if args.algo == 'alphazero' and args.td_steps is not None:
+        parser.error('--td-steps applies to MuZero and UniZero')
     positive_options = (
         'num_simulations', 'eval_simulations', 'n_episode', 'eval_interval_envsteps', 'eval_freq',
         'collector_env_num', 'evaluator_env_num', 'eval_episodes', 'max_episode_steps', 'max_env_step',
         'max_train_iter', 'update_per_collect', 'batch_size', 'game_segment_length', 'num_channels',
+        'td_steps', 'mcts_leaf_batch_size',
     )
     for name in positive_options:
         value = getattr(args, name)
@@ -131,6 +143,7 @@ def main(game: str, default_difficulty: Optional[str] = None, *, parents=()) -> 
         config.policy.replay_ratio = args.replay_ratio
     _set_if_not_none(config.policy, 'batch_size', args.batch_size)
     _set_if_not_none(config.policy, 'game_segment_length', args.game_segment_length)
+    _set_if_not_none(config.policy, 'td_steps', args.td_steps)
     _set_if_not_none(config.policy, 'learning_rate', args.learning_rate)
     _set_if_not_none(config.policy, 'eval_freq', args.eval_freq)
     _set_if_not_none(config.policy, 'stop_win_rate', args.stop_win_rate)
@@ -200,6 +213,11 @@ def main(game: str, default_difficulty: Optional[str] = None, *, parents=()) -> 
         if args.smoke_test:
             config.policy.num_segments = 1
             config.policy.eval_num_simulations = 2
+        if args.unizero_history:
+            enable_unizero_history(config.policy)
+        if args.retain_context_activations:
+            config.policy.model.world_model_cfg.checkpoint_learner_context_heads = False
+        _set_if_not_none(config.policy, 'mcts_leaf_batch_size', args.mcts_leaf_batch_size)
 
     train_args = dict(seed=args.seed, max_env_step=max_env_step)
     _set_if_not_none(train_args, 'max_train_iter', args.max_train_iter)

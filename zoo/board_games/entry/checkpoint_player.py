@@ -37,6 +37,7 @@ class CheckpointPlayer:
         *,
         game: str = 'chinese_chess',
         simulations: Optional[int] = None,
+        mcts_leaf_batch_size: int = 1,
         device: str = 'cpu',
         slots: int = 1,
         num_res_blocks: Optional[int] = None,
@@ -50,6 +51,8 @@ class CheckpointPlayer:
             raise ValueError(f'unsupported board-game checkpoint algorithm: {algorithm!r}')
         if slots < 1 or (simulations is not None and simulations < 1):
             raise ValueError('slots and simulations must be positive')
+        if mcts_leaf_batch_size < 1 or (algorithm != 'unizero' and mcts_leaf_batch_size != 1):
+            raise ValueError('set a positive leaf batch size for UniZero only')
         self.device = torch.device(device)
         if self.device.type == 'cuda' and not torch.cuda.is_available():
             raise ValueError('the selected CUDA device is unavailable')
@@ -69,6 +72,7 @@ class CheckpointPlayer:
         config.policy.cuda = self.device.type == 'cuda'
         if algorithm == 'unizero':
             config.policy.model.world_model_cfg.device = str(self.device)
+            config.policy.mcts_leaf_batch_size = mcts_leaf_batch_size
             if simulations is not None:
                 config.policy.eval_num_simulations = simulations
         elif simulations is not None:

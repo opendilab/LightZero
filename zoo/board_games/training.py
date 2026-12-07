@@ -68,6 +68,24 @@ def sync_env_counts(config):
         )
 
 
+def enable_unizero_history(policy):
+    """Use the repaired history and replay paths from the UniZero segment trainer."""
+    policy.update(
+        learner_replay_context=True,
+        learner_transition_context=True,
+        restore_collect_history=True,
+        replay_boundary_targets=True,
+        bootstrap_value_context=True,
+        eval_mcts_deterministic=True,
+    )
+    policy.model.world_model_cfg.update(
+        context_length=2 * policy.num_unroll_steps,
+        rebuild_kv_window_from_tokens=True,
+        mcts_cache_by_node=True,
+        replay_context_use_prediction_window=True,
+    )
+
+
 def bot_training_config(game, algorithm, env_type, env_module, observation_shape, actions, **env_options):
     if algorithm not in CHECKPOINT_ALGORITHMS:
         raise ValueError(f'unsupported board-game algorithm: {algorithm!r}')
