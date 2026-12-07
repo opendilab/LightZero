@@ -8,14 +8,15 @@ import torch
 import wandb
 from ding.model import model_wrap
 from ding.utils import POLICY_REGISTRY
+from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
 from lzero.mcts import SampledUniZeroMCTSCtree as MCTSCtree
 from lzero.model import ImageTransforms
 from lzero.policy import (DiscreteSupport, InverseScalarTransform,
                           mz_network_output_unpack, phi_transform, prepare_obs,
                           prepare_obs_stack_for_unizero, scalar_transform,
                           select_action, to_torch_float_tensor)
-from lzero.policy.unizero import UniZeroPolicy
-from .utils import configure_optimizers_nanogpt
+from lzero.policy.unizero import UniZeroPolicy, resolve_eval_cache_env_offset
+from .utils import configure_optimizers_nanogpt, initialize_pad_batch
 
 
 def get_action(roots_sampled_actions, i, action):
@@ -139,6 +140,7 @@ class SampledUniZeroPolicy(UniZeroPolicy):
                 dormant_threshold=0.025,
                 # (str) The type of policy loss. Options could be ['kl', 'simple'].
                 policy_loss_type='kl',
+                normalize_prob_of_sampled_actions=False,
                 # (bool) Whether to use Rotary Position Embedding (RoPE) for relative position encoding.
                 # If False, nn.Embedding is used for absolute position encoding.
                 # For more details on RoPE, refer to the author's blog: https://spaces.ac.cn/archives/8265/
@@ -159,8 +161,11 @@ class SampledUniZeroPolicy(UniZeroPolicy):
         sampled_algo=True,
         # (bool) Whether to enable the gumbel-based algorithm (e.g. Gumbel Muzero)
         gumbel_algo=False,
-        # (bool) Whether to use C++ MCTS in policy. If False, use Python implementation.
+        # (bool) Sampled UniZero uses the C++ search.
         mcts_ctree=True,
+        torch_compile=False,
+        isolate_eval_cache=False,
+        empty_cuda_cache_on_cache_reset=False,
         # (bool) Whether to use cuda for network.
         cuda=True,
         # (int) The number of environments used in collecting data.
@@ -349,10 +354,9 @@ class SampledUniZeroPolicy(UniZeroPolicy):
 
         # use model_wrapper for specialized demands of different modes
         self._target_model = copy.deepcopy(self._model)
-        # Ensure that the installed torch version is greater than or equal to 2.0
-        assert int(''.join(filter(str.isdigit, torch.__version__))) >= 200, "We need torch version >= 2.0"
-        self._model = torch.compile(self._model)
-        self._target_model = torch.compile(self._target_model)
+        if self._cfg.torch_compile:
+            self._model = torch.compile(self._model)
+            self._target_model = torch.compile(self._target_model)
         # NOTE: soft target
         self._target_model = model_wrap(
             self._target_model,
@@ -361,6 +365,7 @@ class SampledUniZeroPolicy(UniZeroPolicy):
             update_kwargs={'theta': self._cfg.target_update_theta}
         )
         self._learn_model = self._model
+        self.use_adaptive_entropy_weight = False
 
         if self._cfg.use_augmentation:
             self.image_transforms = ImageTransforms(
@@ -378,21 +383,7 @@ class SampledUniZeroPolicy(UniZeroPolicy):
         self.grad_norm_before = 0.
         self.grad_norm_after = 0.
 
-        if self._cfg.model.model_type == 'conv':
-            # for image-input env
-            self.pad_token_id = -1
-        else:
-            # for text-input env and vector-input env
-            # Retrieve the tokenizer from the encoder module if it exists
-            encoder_tokenizer = getattr(self._model.tokenizer.encoder, 'tokenizer', None)
-
-            # Extract the padding token ID from the tokenizer if available, otherwise use 0 as default. Used in _reset_collect()
-            # The pad_token_id is used to identify padding tokens in sequences, which is essential for:
-            # 1. Masking padded positions during attention computation to prevent them from affecting the output
-            # 2. Properly handling variable-length sequences in batch processing
-            # 3. Distinguishing between actual tokens and padding in loss calculation
-            # Default value 0 is a common convention when no specific padding token is defined
-            self.pad_token_id = encoder_tokenizer.pad_token_id if encoder_tokenizer is not None else 0
+        self.pad_token_id = self._observation_pad_token_id()
         
         
     # @profile
@@ -657,21 +648,17 @@ class SampledUniZeroPolicy(UniZeroPolicy):
         """
         self._collect_model = self._model
 
-        if self._cfg.mcts_ctree:
-            self._mcts_collect = MCTSCtree(self._cfg)
-        else:
-            self._mcts_collect = MCTSPtree(self._cfg)
+        if not self._cfg.mcts_ctree:
+            raise NotImplementedError('Sampled UniZero requires mcts_ctree=True.')
+        self._mcts_collect = MCTSCtree(self._cfg)
         self._collect_mcts_temperature = 1.
         self._collect_epsilon = 0.0
         self.collector_env_num = self._cfg.collector_env_num
-        if self._cfg.model.model_type == 'conv':
-            self.last_batch_obs = torch.zeros(
-                [self.collector_env_num, self._cfg.model.observation_shape[0], 64, 64]).to(self._cfg.device)
-            self.last_batch_action = [-1 for i in range(self.collector_env_num)]
-        elif self._cfg.model.model_type == 'mlp':
-            self.last_batch_obs = torch.zeros([self.collector_env_num, self._cfg.model.observation_shape]).to(
-                self._cfg.device)
-            self.last_batch_action = [-1 for i in range(self.collector_env_num)]
+        self.pad_token_id = self._observation_pad_token_id()
+        self.last_batch_obs_collect = initialize_pad_batch(
+            self._cfg.model.observation_shape, self.collector_env_num, self._cfg.device, self.pad_token_id
+        )
+        self.last_batch_action_collect = [-1] * self.collector_env_num
 
     # @profile
     def _forward_collect(
@@ -682,7 +669,7 @@ class SampledUniZeroPolicy(UniZeroPolicy):
             to_play: List = [-1],
             epsilon: float = 0.25,
             ready_env_id: np.array = None,
-            timestep: List = [0]
+            timestep: Union[int, List[int]] = 0
     ) -> Dict:
         """
         Overview:
@@ -714,15 +701,21 @@ class SampledUniZeroPolicy(UniZeroPolicy):
         self._collect_mcts_temperature = temperature
         self._collect_epsilon = epsilon
         active_collect_env_num = data.shape[0]
-        if ready_env_id is None:
-            ready_env_id = np.arange(active_collect_env_num)
+        ready_env_id = self._normalize_ready_env_id(ready_env_id, active_collect_env_num)
+        if np.isscalar(timestep):
+            timestep = [timestep] * active_collect_env_num
         output = {i: None for i in ready_env_id}
 
         with torch.no_grad():
-            network_output = self._collect_model.initial_inference(self.last_batch_obs, self.last_batch_action, data, timestep)
+            last_obs, last_actions = self._select_last_infer_inputs(
+                self.last_batch_obs_collect, self.last_batch_action_collect, ready_env_id, self.collector_env_num
+            )
+            network_output = self._collect_model.initial_inference(
+                last_obs, last_actions, data, timestep, ready_env_id=ready_env_id,
+            )
             latent_state_roots, reward_roots, pred_values, policy_logits = mz_network_output_unpack(network_output)
 
-            pred_values = self.value_inverse_scalar_transform_handle(pred_values).detach().cpu().numpy()
+            pred_values = self._mcts_collect.value_inverse_scalar_transform_handle(pred_values).detach().cpu().numpy()
             latent_state_roots = latent_state_roots.detach().cpu().numpy()
             policy_logits = policy_logits.detach().cpu().numpy().tolist()
 
@@ -743,15 +736,10 @@ class SampledUniZeroPolicy(UniZeroPolicy):
                                     ).astype(np.float32).tolist() for j in range(active_collect_env_num)
             ]
 
-            if self._cfg.mcts_ctree:
-                # cpp mcts_tree
-                roots = MCTSCtree.roots(
-                    active_collect_env_num, legal_actions, self._cfg.model.action_space_size,
-                    self._cfg.model.num_of_sampled_actions, self._cfg.model.continuous_action_space
-                )
-            else:
-                # python mcts_tree
-                roots = MCTSPtree.roots(active_collect_env_num, legal_actions)
+            roots = MCTSCtree.roots(
+                active_collect_env_num, legal_actions, self._cfg.model.action_space_size,
+                self._cfg.model.num_of_sampled_actions, self._cfg.model.continuous_action_space,
+            )
 
             roots.prepare(self._cfg.root_noise_weight, noises, reward_roots, policy_logits, to_play)
             self._mcts_collect.search(roots, self._collect_model, latent_state_roots, to_play, timestep)
@@ -768,12 +756,7 @@ class SampledUniZeroPolicy(UniZeroPolicy):
             batch_action = []
             for i, env_id in enumerate(ready_env_id):
                 distributions, value = roots_visit_count_distributions[i], roots_values[i]
-                if self._cfg.mcts_ctree:
-                    # In ctree, the method roots.get_sampled_actions() returns a list object.
-                    root_sampled_actions = np.array([action for action in roots_sampled_actions[i]])
-                else:
-                    # In ptree, the same method roots.get_sampled_actions() returns an Action object.
-                    root_sampled_actions = np.array([action.value for action in roots_sampled_actions[i]])
+                root_sampled_actions = np.asarray(roots_sampled_actions[i])
 
                 # NOTE: Only legal actions possess visit counts, so the ``action_index_in_legal_action_set`` represents
                 # the index within the legal action set, rather than the index in the entire action set.
@@ -781,12 +764,7 @@ class SampledUniZeroPolicy(UniZeroPolicy):
                     distributions, temperature=self._collect_mcts_temperature, deterministic=False
                 )
 
-                if self._cfg.mcts_ctree:
-                    # In ctree, the method roots.get_sampled_actions() returns a list object.
-                    action = np.array(roots_sampled_actions[i][action])
-                else:
-                    # In ptree, the same method roots.get_sampled_actions() returns an Action object.
-                    action = roots_sampled_actions[i][action].value
+                action = root_sampled_actions[action]
 
                 if not self._cfg.model.continuous_action_space:
                     action = int(action.item())
@@ -810,14 +788,10 @@ class SampledUniZeroPolicy(UniZeroPolicy):
                 }
                 batch_action.append(action)
 
-            self.last_batch_obs = data
-            self.last_batch_action = batch_action
-
-            # ========= TODO: for muzero_segment_collector now =========
-            if active_collect_env_num < self.collector_env_num:
-                print('==========collect_forward============')
-                print(f'len(self.last_batch_obs) < self.collector_env_num, {active_collect_env_num}<{self.collector_env_num}')
-                self._reset_collect(reset_init_data=True) 
+            self._update_last_infer_inputs(
+                'last_batch_obs_collect', 'last_batch_action_collect',
+                data, batch_action, ready_env_id, self.collector_env_num,
+            )
 
         return output
 
@@ -827,23 +801,22 @@ class SampledUniZeroPolicy(UniZeroPolicy):
             Evaluate mode init method. Called by ``self.__init__``. Initialize the eval model and MCTS utils.
         """
         self._eval_model = self._model
-        if self._cfg.mcts_ctree:
-            self._mcts_eval = MCTSCtree(self._cfg)
-        else:
-            self._mcts_eval = MCTSPtree(self._cfg)
+        if not self._cfg.mcts_ctree:
+            raise NotImplementedError('Sampled UniZero requires mcts_ctree=True.')
+        self._mcts_eval = MCTSCtree(self._cfg)
         self.evaluator_env_num = self._cfg.evaluator_env_num
-
-        if self._cfg.model.model_type == 'conv':
-            self.last_batch_obs = torch.zeros(
-                [self.evaluator_env_num, self._cfg.model.observation_shape[0], 64, 64]).to(self._cfg.device)
-            self.last_batch_action = [-1 for _ in range(self.evaluator_env_num)]
-        elif self._cfg.model.model_type == 'mlp':
-            self.last_batch_obs = torch.zeros([self.evaluator_env_num, self._cfg.model.observation_shape]).to(
-                self._cfg.device)
-            self.last_batch_action = [-1 for _ in range(self.evaluator_env_num)]
+        self.pad_token_id = self._observation_pad_token_id()
+        self._eval_cache_env_offset = resolve_eval_cache_env_offset(
+            self._eval_model.world_model.env_num, self._cfg.collector_env_num, self.evaluator_env_num,
+            self._cfg.isolate_eval_cache,
+        )
+        self.last_batch_obs_eval = initialize_pad_batch(
+            self._cfg.model.observation_shape, self.evaluator_env_num, self._cfg.device, self.pad_token_id
+        )
+        self.last_batch_action_eval = [-1] * self.evaluator_env_num
 
     def _forward_eval(self, data: torch.Tensor, action_mask: list, to_play: List = [-1],
-                      ready_env_id: np.array = None, timestep: int = 0) -> Dict:
+                      ready_env_id: np.array = None, timestep: Union[int, List[int]] = 0) -> Dict:
         """
         Overview:
             The forward function for evaluating the current policy in eval mode. Use model to execute MCTS search.
@@ -867,15 +840,22 @@ class SampledUniZeroPolicy(UniZeroPolicy):
         """
         self._eval_model.eval()
         active_eval_env_num = data.shape[0]
-        if ready_env_id is None:
-            ready_env_id = np.arange(active_eval_env_num)
+        ready_env_id = self._normalize_ready_env_id(ready_env_id, active_eval_env_num)
+        if np.isscalar(timestep):
+            timestep = [timestep] * active_eval_env_num
         output = {i: None for i in ready_env_id}
         with torch.no_grad():
-            network_output = self._eval_model.initial_inference(self.last_batch_obs, self.last_batch_action, data, timestep)
+            last_obs, last_actions = self._select_last_infer_inputs(
+                self.last_batch_obs_eval, self.last_batch_action_eval, ready_env_id, self.evaluator_env_num
+            )
+            cache_ids = [env_id + self._eval_cache_env_offset for env_id in ready_env_id]
+            network_output = self._eval_model.initial_inference(
+                last_obs, last_actions, data, timestep, ready_env_id=cache_ids,
+            )
             latent_state_roots, reward_roots, pred_values, policy_logits = mz_network_output_unpack(network_output)
 
             # if not in training, obtain the scalars of the value/reward
-            pred_values = self.value_inverse_scalar_transform_handle(pred_values).detach().cpu().numpy()  # shape（B, 1）
+            pred_values = self._mcts_eval.value_inverse_scalar_transform_handle(pred_values).detach().cpu().numpy()
             latent_state_roots = latent_state_roots.detach().cpu().numpy()
             policy_logits = policy_logits.detach().cpu().numpy().tolist()  # list shape（B, A）
 
@@ -890,15 +870,10 @@ class SampledUniZeroPolicy(UniZeroPolicy):
                     [i for i, x in enumerate(action_mask[j]) if x == 1] for j in range(active_eval_env_num)
                 ]
 
-            if self._cfg.mcts_ctree:
-                # cpp mcts_tree
-                roots = MCTSCtree.roots(
-                    active_eval_env_num, legal_actions, self._cfg.model.action_space_size,
-                    self._cfg.model.num_of_sampled_actions, self._cfg.model.continuous_action_space
-                )
-            else:
-                # python mcts_tree
-                roots = MCTSPtree.roots(active_eval_env_num, legal_actions)
+            roots = MCTSCtree.roots(
+                active_eval_env_num, legal_actions, self._cfg.model.action_space_size,
+                self._cfg.model.num_of_sampled_actions, self._cfg.model.continuous_action_space,
+            )
             roots.prepare_no_noise(reward_roots, policy_logits, to_play)
             self._mcts_eval.search(roots, self._eval_model, latent_state_roots, to_play, timestep)
 
@@ -943,10 +918,39 @@ class SampledUniZeroPolicy(UniZeroPolicy):
                 }
                 batch_action.append(action)
 
-            self.last_batch_obs = data
-            self.last_batch_action = batch_action
+            self._update_last_infer_inputs(
+                'last_batch_obs_eval', 'last_batch_action_eval',
+                data, batch_action, ready_env_id, self.evaluator_env_num,
+            )
 
         return output
+
+    @staticmethod
+    def _match_compile_prefix(model, weights):
+        prefix = '_orig_mod.'
+        compiled = hasattr(model, '_orig_mod')
+        saved_compiled = any(key.startswith(prefix) for key in weights)
+        if compiled == saved_compiled:
+            return weights
+        if compiled:
+            return {prefix + key: value for key, value in weights.items()}
+
+        weights = copy.copy(weights)
+        if hasattr(weights, '_metadata'):
+            weights._metadata = weights._metadata.copy()
+        consume_prefix_in_state_dict_if_present(weights, prefix)
+        return weights
+
+    def _load_state_dict_learn(self, state_dict: Dict) -> None:
+        super()._load_state_dict_learn(dict(
+            state_dict,
+            model=self._match_compile_prefix(self._learn_model, state_dict['model']),
+            target_model=self._match_compile_prefix(self._target_model, state_dict['target_model']),
+        ))
+
+    def _load_state_dict_eval(self, state_dict: Dict) -> None:
+        weights = self._match_compile_prefix(self._eval_model, state_dict['model'])
+        self._eval_model.load_state_dict(weights)
 
 
     def _monitor_vars_learn(self) -> List[str]:

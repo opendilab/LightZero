@@ -3377,8 +3377,21 @@ class WorldModel(
         mask = batch.get('transition_mask', batch['mask_padding']) if element == 'rewards' else batch['mask_padding']
         mask_padding = rearrange(mask, 'b t -> (b t)')
 
-        # Compute cross-entropy loss
-        loss = -(torch.log_softmax(logits, dim=1) * labels).sum(1)
+        log_probs = torch.log_softmax(logits, dim=1)
+        target_log_probs = log_probs
+        if element == 'policy' and 'child_sampled_actions' in batch:
+            sampled_ids = batch['child_sampled_actions'].reshape(labels.shape).long()
+            # Replay policy columns are indexed by sampled action; -1 pads short rows.
+            valid_actions = (sampled_ids != -1) & mask_padding.unsqueeze(1)
+            sampled_ids = sampled_ids.masked_fill(~valid_actions, 0)
+            target_log_probs = log_probs.gather(1, sampled_ids)
+            if getattr(self.config, 'normalize_prob_of_sampled_actions', False):
+                target_log_probs = target_log_probs.masked_fill(~valid_actions, -torch.inf)
+                target_log_probs = target_log_probs.masked_fill(~valid_actions.any(1, keepdim=True), 0)
+                target_log_probs = torch.log_softmax(target_log_probs, dim=1)
+            target_log_probs = target_log_probs.masked_fill(~valid_actions, 0)
+
+        loss = -(target_log_probs * labels).sum(1)
         loss = (loss * mask_padding)
 
         if torch.isnan(loss).any():
@@ -3451,7 +3464,7 @@ class WorldModel(
         if self.continuous_action_space:
             return None, labels_value.reshape(-1, self.support_size)
         else:
-            return labels_policy.reshape(-1, self.action_space_size), labels_value.reshape(-1, self.support_size)
+            return labels_policy.reshape(-1, target_policy.shape[-1]), labels_value.reshape(-1, self.support_size)
 
     def clear_caches(self):
         """

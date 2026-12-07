@@ -2187,6 +2187,8 @@ class UniZeroPolicy(MuZeroPolicy):
             )
             last_actions = [-1 for _ in range(total_env_num)]
 
+        if last_obs.dtype != data.dtype:
+            last_obs = last_obs.to(dtype=data.dtype)
         for batch_idx, env_id in enumerate(ready_env_id):
             last_obs[env_id].copy_(data[batch_idx])
             last_actions[env_id] = batch_action[batch_idx]
