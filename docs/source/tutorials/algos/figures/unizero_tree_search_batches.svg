@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 670" role="img" aria-labelledby="title desc">
-  <title id="title">UniZero 同父预取与同树并发选叶</title>
+  <title id="title">UniZero 同父预取与同树批量选叶</title>
   <desc id="desc">上图选中 A1 并预取同父的 A2、A3，只回传 A1。下图沿橙色虚线路径预订 L1 到 L4，合批推理后分别回传。</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto">
@@ -52,7 +52,7 @@
   <text x="503" y="306">缓存 A2、A3 的预测</text>
 
   <rect class="panel" x="8" y="344" width="664" height="318" rx="16"/>
-  <text class="title" x="340" y="381">同树并发选叶 · 宽度 4</text>
+  <text class="title" x="340" y="381">同树批量选叶 · 宽度 4</text>
 
   <path class="pending" d="M 327 438 L 243 462 M 355 438 L 451 462 M 195 494 L 110 520 M 222 494 L 248 520 M 455 494 L 417 520 M 483 494 L 553 520"/>
   <rect class="node" x="300" y="404" width="80" height="36" rx="10"/>
