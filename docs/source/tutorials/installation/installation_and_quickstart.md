@@ -83,4 +83,22 @@ cd LightZero
 python3 -u zoo/board_games/tictactoe/config/tictactoe_muzero_bot_mode_config.py
 ```
 
-Feel free to reach out with any questions or issues as you explore LightZero!
+#### Train against the built-in Xiangqi opponent
+
+From the repository root, run the MuZero example against a fixed random opponent. The same entry point accepts `alphazero`.
+
+```bash
+python -m zoo.board_games.chinese_chess.entry.train_random_bot muzero --max-env-step 10000 --cpu
+```
+
+For training options and checkpoint evaluation, see the [Xiangqi guide](https://github.com/opendilab/LightZero/tree/main/zoo/board_games/chinese_chess).
+
+#### Board-game throughput and replay memory
+
+- AlphaZero's C++ search batches leaf inference across ready environments. The game rules and environment callbacks still run on the CPU. To compare collection steps per second, vary `--collector-env-num` while keeping `--num-simulations` fixed.
+- The MuZero and UniZero replay buffers store game segments in RAM. `policy.replay_buffer_size` sets the capacity in transitions. Observation shape, frame stacking and segment lookahead affect the memory needed for that capacity.
+- LightZero's CI uses standard CPython. Free-threaded CPython has no validation coverage in the current CI matrix.
+
+#### EfficientZero variants
+
+Sampled EfficientZero combines EfficientZero with sampled-action tree search for continuous or large discrete action spaces. The EfficientZero v2 integration is tracked in [PR #461](https://github.com/opendilab/LightZero/pull/461).
