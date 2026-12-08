@@ -33,8 +33,27 @@ OMP_NUM_THREADS=1 python -m pytest -q tests/test_numpy_training_compatibility.py
 ```
 
 For NumPy 1, use Python 3.11 and substitute `numpy==1.26.4` for the NumPy
-requirement. The native-only ABI matrix in [PR #515](https://github.com/opendilab/LightZero/pull/515)
-is complementary; it does not replace the full-stack installation/training gate.
+requirement.
+
+## Native MCTS compatibility
+
+The [native MCTS workflow](../.github/workflows/numpy-ctree.yml) builds the six
+Cython MuZero-family tree extensions with NumPy 1.26.4 and NumPy 2. It runs each
+build under both runtime versions on Python 3.11. The tests load the compiled
+binaries, run MuZero traversal and backpropagation, and exercise the native
+leaf-batch interface used by UniZero. Missing extensions fail the checks.
+
+In a fresh Python 3.11 environment:
+
+```bash
+python -m pip install 'setuptools<81' wheel 'Cython>=3' pytest pytest-timeout 'numpy>=2,<3'
+python setup.py build_ext --inplace
+python -m pytest -q tests/test_ctree_numpy_compatibility.py
+```
+
+These checks cover the Cython extensions independently of DI-engine. The
+full-stack workflow above covers installation and training. The separate
+pybind11 AlphaZero extensions have their own tests.
 
 ## Environment and validation scope
 
