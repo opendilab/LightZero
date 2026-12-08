@@ -152,6 +152,7 @@ def bot_training_config(game, algorithm, env_type, env_module, observation_shape
         )
         policy.update(
             isolate_eval_cache=True,
+            collect_num_simulations=policy.num_simulations,
             eval_num_simulations=policy.num_simulations,
             num_segments=env.collector_env_num,
         )

@@ -325,15 +325,16 @@ class MuZeroGameBuffer(GameBuffer):
             # prepare the corresponding observations for bootstrapped values o_{t+k}
             # o[t+ td_steps, t + td_steps + stack frames + num_unroll_steps]
             # t=2+3 -> o[2+3, 2+3+4+5] -> o[5, 14]
-            game_obs = game_segment.get_unroll_obs(state_index + td_steps, self._cfg.num_unroll_steps)
+            truncation_length = self._td_bootstrap_state_count(game_segment)
+            bootstrap_start = state_index + td_steps
+            if bootstrap_start < truncation_length:
+                game_obs = game_segment.get_unroll_obs(bootstrap_start, self._cfg.num_unroll_steps)
 
             rewards_list.append(game_segment.reward_segment)
             
             # for board games
             action_mask_segment.append(game_segment.action_mask_segment)
             to_play_segment.append(game_segment.to_play_segment)
-
-            truncation_length = self._td_bootstrap_state_count(game_segment)
 
             for current_index in range(state_index, state_index + self._cfg.num_unroll_steps + 1):
                 # get the <num_unroll_steps+1>  bootstrapped target obs
@@ -464,6 +465,35 @@ class MuZeroGameBuffer(GameBuffer):
         # Return the float value of the reward.
         return float(r)
 
+    def _compute_undiscounted_board_game_targets(
+            self, rewards_list, positions, td_steps_list, bootstrap_values, to_play_segment
+    ):
+        """Reuse reward sums across unroll states in single-player bot mode."""
+        if self._cfg.env_type != 'board_games' or self._cfg.discount_factor != 1:
+            return None
+        if any(not np.all(np.asarray(turns) == -1) for turns in to_play_segment):
+            return None
+        rewards = [np.asarray(row) for row in rewards_list]
+        if any(row.ndim != 1 for row in rewards):
+            return None
+
+        offsets = np.arange(self._cfg.num_unroll_steps + 1)
+        starts = np.asarray(positions)[:, None] + offsets
+        horizons = np.asarray(td_steps_list).reshape(starts.shape)
+        target_rewards = np.zeros(starts.shape, dtype=np.float64)
+        target_values = np.asarray(bootstrap_values, dtype=np.float64).reshape(starts.shape).copy()
+        for index, row in enumerate(rewards):
+            reward_count = len(row)
+            prefix = np.empty(reward_count + 1, dtype=np.float64)
+            prefix[0] = 0
+            np.cumsum(row, dtype=np.float64, out=prefix[1:])
+            begin = np.minimum(starts[index], reward_count)
+            end = np.minimum(starts[index] + horizons[index], reward_count)
+            target_values[index] += prefix[end] - prefix[begin]
+            valid = begin < reward_count
+            target_rewards[index, valid] = row[begin[valid]]
+        return target_rewards, target_values
+
     def _compute_target_reward_value(self, reward_value_context: List[Any], model: Any) -> Tuple[Any, Any]:
         """
         Overview:
@@ -502,6 +532,12 @@ class MuZeroGameBuffer(GameBuffer):
                     value_list[indices] = values.cpu().numpy().reshape(-1)
             if not np.isfinite(value_list).all():
                 raise FloatingPointError('MuZero target network returned a non-finite bootstrap value')
+
+            targets = self._compute_undiscounted_board_game_targets(
+                rewards_list, pos_in_game_segment_list, td_steps_list, value_list, to_play_segment,
+            )
+            if targets is not None:
+                return targets
 
             # get last state value
             if self._cfg.env_type == 'board_games' and to_play_segment[0][0] in [1, 2]:

@@ -48,6 +48,7 @@ def _parser(algorithms, default_difficulty: Optional[str], parents) -> argparse.
     updates = parser.add_mutually_exclusive_group()
     updates.add_argument('--update-per-collect', type=int, default=None)
     updates.add_argument('--replay-ratio', type=float, help='learner updates per collected transition')
+    parser.add_argument('--prioritized-replay', action='store_true', help='sample replay by value prediction error')
     parser.add_argument('--batch-size', type=int, default=None)
     parser.add_argument('--game-segment-length', type=int, default=None)
     parser.add_argument('--td-steps', type=int, default=None, help='MuZero or UniZero value target horizon')
@@ -66,6 +67,7 @@ def _parser(algorithms, default_difficulty: Optional[str], parents) -> argparse.
     checkpoints = parser.add_mutually_exclusive_group()
     checkpoints.add_argument('--checkpoint', type=Path, help='load a local learner checkpoint')
     checkpoints.add_argument('--init-weights', type=Path, help='start with checkpoint weights and a fresh optimizer')
+    parser.add_argument('--resume-buffer-min-transitions', type=int, help='collect this much replay before resumed learning')
     parser.add_argument('--cpu', action='store_true', help='disable CUDA')
     parser.add_argument('--smoke-test', action='store_true', help='apply a tiny startup-only configuration')
     return parser
@@ -80,6 +82,7 @@ def main(game: str, default_difficulty: Optional[str] = None, *, parents=()) -> 
     algorithms = ('alphazero', *CHECKPOINT_ALGORITHMS) if game == 'chinese_chess' else CHECKPOINT_ALGORITHMS
     parser = _parser(algorithms, default_difficulty, parents)
     args = parser.parse_args()
+    resume_muzero = game == 'chinese_chess' and args.algo == 'muzero' and args.checkpoint is not None
     if args.stop_win_rate is not None and (args.algo == 'alphazero' or not 0 <= args.stop_win_rate <= 1):
         parser.error('--stop-win-rate must be between 0 and 1 for MuZero or UniZero')
     segment_options = (args.eval_simulations, args.eval_interval_envsteps, args.keep_checkpoints)
@@ -91,6 +94,13 @@ def main(game: str, default_difficulty: Optional[str] = None, *, parents=()) -> 
         parser.error('--unizero-history, --retain-context-activations and --mcts-leaf-batch-size apply to UniZero')
     if args.algo == 'alphazero' and args.td_steps is not None:
         parser.error('--td-steps applies to MuZero and UniZero')
+    if args.algo == 'alphazero' and args.prioritized_replay:
+        parser.error('--prioritized-replay applies to MuZero and UniZero')
+    if args.resume_buffer_min_transitions is not None and (
+        args.resume_buffer_min_transitions < 0 or args.checkpoint is None
+        or not (resume_muzero or args.algo == 'unizero')
+    ):
+        parser.error('--resume-buffer-min-transitions requires a non-negative count and a supported --checkpoint resume')
     positive_options = (
         'num_simulations', 'eval_simulations', 'n_episode', 'eval_interval_envsteps', 'eval_freq',
         'collector_env_num', 'evaluator_env_num', 'eval_episodes', 'max_episode_steps', 'max_env_step',
@@ -141,6 +151,12 @@ def main(game: str, default_difficulty: Optional[str] = None, *, parents=()) -> 
     if args.replay_ratio is not None:
         config.policy.update_per_collect = None
         config.policy.replay_ratio = args.replay_ratio
+    if args.prioritized_replay:
+        config.policy.use_priority = True
+        config.policy.use_max_priority_for_new_data = True
+    if resume_muzero:
+        config.policy.resume_training_counters = True
+    _set_if_not_none(config.policy, 'resume_buffer_min_transitions', args.resume_buffer_min_transitions)
     _set_if_not_none(config.policy, 'batch_size', args.batch_size)
     _set_if_not_none(config.policy, 'game_segment_length', args.game_segment_length)
     _set_if_not_none(config.policy, 'td_steps', args.td_steps)
@@ -163,6 +179,7 @@ def main(game: str, default_difficulty: Optional[str] = None, *, parents=()) -> 
     _set_if_not_none(config.env, 'n_evaluator_episode', args.eval_episodes)
     if args.algo == 'unizero':
         config.policy.num_segments = args.n_episode or config.env.collector_env_num
+        _set_if_not_none(config.policy, 'collect_num_simulations', args.num_simulations)
         _set_if_not_none(config.policy, 'eval_num_simulations', args.eval_simulations or args.num_simulations)
         _set_if_not_none(config.policy, 'eval_interval_envsteps', args.eval_interval_envsteps)
         _set_if_not_none(config.policy, 'periodic_ckpt_keep_last', args.keep_checkpoints)
@@ -212,6 +229,7 @@ def main(game: str, default_difficulty: Optional[str] = None, *, parents=()) -> 
         config.policy.model.world_model_cfg.device = 'cuda' if config.policy.cuda else 'cpu'
         if args.smoke_test:
             config.policy.num_segments = 1
+            config.policy.collect_num_simulations = 2
             config.policy.eval_num_simulations = 2
         if args.unizero_history:
             enable_unizero_history(config.policy)

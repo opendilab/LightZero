@@ -71,6 +71,7 @@ main_config = EasyDict(
         optim_type='AdamW',
         learning_rate=3e-4,
         num_simulations=num_simulations,
+        collect_num_simulations=num_simulations,
         eval_num_simulations=num_simulations,
         reanalyze_ratio=0.0,
         num_segments=collector_env_num,

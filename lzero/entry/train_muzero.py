@@ -18,7 +18,10 @@ from lzero.worker import MuZeroCollector as Collector
 from lzero.worker import MuZeroEvaluator as Evaluator
 from tensorboardX import SummaryWriter
 
-from .utils import calculate_update_per_collect, initialize_policy_weights, random_collect
+from .utils import (
+    _required_replay_transitions, _restore_resume_counters, calculate_update_per_collect,
+    initialize_policy_weights, random_collect,
+)
 
 
 def train_muzero(
@@ -95,12 +98,17 @@ def train_muzero(
 
     policy = create_policy(cfg.policy, model=model, enable_field=['learn', 'collect', 'eval'])
 
-    # load pretrained model
+    resume_train_iter, resume_envstep = 0, 0
     if model_path is not None:
         if cfg.policy.get('load_weights_only', False):
             initialize_policy_weights(policy, torch.load(model_path, map_location='cpu', weights_only=True))
         else:
-            policy.learn_mode.load_state_dict(torch.load(model_path, map_location=cfg.policy.device))
+            checkpoint = torch.load(model_path, map_location=cfg.policy.device)
+            policy.learn_mode.load_state_dict(checkpoint)
+            if cfg.policy.get('resume_training_counters', False):
+                resume_train_iter = checkpoint.get('last_iter', 0)
+                resume_envstep = checkpoint.get('last_step', 0)
+            del checkpoint
 
     # Create worker components: learner, collector, evaluator, replay buffer, commander.
     tb_logger = SummaryWriter(os.path.join('./{}/log/'.format(cfg.exp_name), 'serial')) if get_rank() == 0 else None
@@ -136,6 +144,10 @@ def train_muzero(
     # ==============================================================
     # Learner's before_run hook.
     learner.call_hook('before_run')
+    _restore_resume_counters(learner, collector, resume_train_iter, resume_envstep)
+    required_replay_transitions = _required_replay_transitions(
+        resume_train_iter, batch_size, int(cfg.policy.get('resume_buffer_min_transitions', 0))
+    )
     if policy_config.use_wandb:
         policy.set_train_iter_env_step(learner.train_iter, collector.envstep)
 
@@ -145,7 +157,7 @@ def train_muzero(
     # The purpose of collecting random data before training:
     # Exploration: Collecting random data helps the agent explore the environment and avoid getting stuck in a suboptimal policy prematurely.
     # Comparison: By observing the agent's performance during random action-taking, we can establish a baseline to evaluate the effectiveness of reinforcement learning algorithms.
-    if cfg.policy.random_collect_episode_num > 0:
+    if cfg.policy.random_collect_episode_num > 0 and collector.envstep < max_env_step:
         random_collect(cfg.policy, policy, LightZeroRandomPolicy, collector, collector_env, replay_buffer)
     if cfg.policy.eval_offline:
         eval_train_iter_list = []
@@ -154,7 +166,7 @@ def train_muzero(
     # Evaluate the random agent
     stop, reward = evaluator.eval(learner.save_checkpoint, learner.train_iter, collector.envstep)
 
-    while True:
+    while collector.envstep < max_env_step and learner.train_iter < max_train_iter:
         log_buffer_memory_usage(learner.train_iter, replay_buffer, tb_logger)
         log_buffer_run_time(learner.train_iter, replay_buffer, tb_logger)
         collect_kwargs = {}
@@ -202,12 +214,14 @@ def train_muzero(
         # Learn policy from collected data.
         for i in range(update_per_collect):
             # Learner will train ``update_per_collect`` times in one iteration.
-            if replay_buffer.get_num_of_transitions() > batch_size:
+            if replay_buffer.get_num_of_transitions() > batch_size and (
+                resume_train_iter <= 0 or replay_buffer.get_num_of_sampleable_transitions() >= required_replay_transitions
+            ):
                 train_data = replay_buffer.sample(batch_size, policy)
             else:
                 logging.warning(
                     f'The data in replay_buffer is not sufficient to sample a mini-batch: '
-                    f'batch_size: {batch_size}, '
+                    f'required_transitions: {required_replay_transitions}, '
                     f'{replay_buffer} '
                     f'continue to collect now ....'
                 )

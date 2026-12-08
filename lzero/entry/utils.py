@@ -514,6 +514,31 @@ def initialize_policy_weights(policy: Policy, checkpoint: dict) -> None:
     policy.learn_mode.load_state_dict(state)
 
 
+def _restore_resume_counters(learner, collector, train_iter: int, envstep: int) -> None:
+    """Restore the counters used by the loop and written to learner checkpoints."""
+    if train_iter > 0:
+        learner._last_iter.update(train_iter)
+    if envstep > 0:
+        collector._total_envstep_count = envstep
+        learner.collector_envstep = envstep
+
+
+def _required_replay_transitions(
+        resume_train_iter: int, batch_size: int, resume_buffer_min_transitions: int
+) -> int:
+    """Refill the in-memory replay buffer before updating a resumed learner."""
+    if batch_size <= 0:
+        raise ValueError(f'batch_size must be positive, got {batch_size}')
+    if resume_buffer_min_transitions < 0:
+        raise ValueError(
+            f'resume_buffer_min_transitions must be non-negative, got {resume_buffer_min_transitions}'
+        )
+    one_full_batch = batch_size + 1  # Preserve the existing strict ``> batch_size`` condition.
+    if resume_train_iter <= 0:
+        return one_full_batch
+    return max(one_full_batch, resume_buffer_min_transitions)
+
+
 def calculate_update_per_collect(
     cfg: EasyDict,
     new_data: List[List[torch.Tensor]],

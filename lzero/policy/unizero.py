@@ -1121,6 +1121,8 @@ class UniZeroPolicy(MuZeroPolicy):
         self._reward_label_smoothing_eps = scalar_smoothing_eps(self._cfg, 'reward')
         self._value_label_smoothing_eps = scalar_smoothing_eps(self._cfg, 'value')
         self._scalar_label_smoothing_mode = self._cfg.get('scalar_label_smoothing_mode', 'uniform')
+        if self._cfg.use_priority:
+            self._model.world_model.config.use_priority = True
         if self._cfg.optim_type == 'SGD':
             # Configure SGD optimizer
             self._optimizer_world_model = torch.optim.SGD(

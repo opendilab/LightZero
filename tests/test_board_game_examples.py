@@ -5,6 +5,7 @@ from http import HTTPStatus
 
 import pytest
 from ding.config import compile_config
+from ding.policy import create_policy
 
 from zoo.board_games.entry import train_bot
 from zoo.board_games.entry.play_web import GameError, Games, GameSpec
@@ -57,6 +58,7 @@ def test_training_writes_metadata_before_the_learner_starts(tmp_path, monkeypatc
     monkeypatch.setattr(sys, 'argv', [
         'train_bot', 'unizero', '--cpu', '--exp-name', str(run), '--unizero-history',
         '--retain-context-activations', '--mcts-leaf-batch-size', '4', '--td-steps', '361',
+        '--num-simulations', '17', '--eval-simulations', '29', '--prioritized-replay',
     ])
 
     def train(configs, **kwargs):
@@ -72,6 +74,57 @@ def test_training_writes_metadata_before_the_learner_starts(tmp_path, monkeypatc
         assert config.policy.replay_boundary_targets is True
         assert config.policy.mcts_leaf_batch_size == 4
         assert config.policy.td_steps == 361
+        assert config.policy.collect_num_simulations == 17
+        assert config.policy.eval_num_simulations == 29
+        assert config.policy.use_priority is True
+        assert config.policy.use_max_priority_for_new_data is True
 
     monkeypatch.setattr(train_bot, '_trainer', lambda _: train)
     train_bot.main('go19')
+
+
+@pytest.mark.parametrize('difficulty', ['easy', 'random'])
+def test_xiangqi_alphazero_bot_difficulty(tmp_path, monkeypatch, difficulty):
+    arguments = ['train_bot', 'alphazero', '--cpu', '--exp-name', str(tmp_path / 'run')]
+    if difficulty == 'random':
+        arguments.extend(['--bot-difficulty', difficulty])
+    monkeypatch.setattr(sys, 'argv', arguments)
+
+    def train(configs, **kwargs):
+        assert configs[0].env.bot_difficulty == difficulty
+
+    monkeypatch.setattr(train_bot, '_trainer', lambda _: train)
+    train_bot.main('chinese_chess')
+
+
+@pytest.mark.parametrize('option', ['--checkpoint', '--init-weights'])
+def test_xiangqi_muzero_resume_mode(tmp_path, monkeypatch, option):
+    checkpoint = tmp_path / 'iteration_100.pth.tar'
+    checkpoint.touch()
+    arguments = ['train_bot', 'muzero', '--cpu', '--exp-name', str(tmp_path / 'run'), option, str(checkpoint)]
+    resuming = option == '--checkpoint'
+    if resuming:
+        arguments.extend(['--resume-buffer-min-transitions', '10000'])
+    monkeypatch.setattr(sys, 'argv', arguments)
+
+    def train(configs, **kwargs):
+        policy = configs[0].policy
+        assert kwargs['model_path'] == str(checkpoint)
+        assert policy.get('resume_training_counters', False) == resuming
+        assert policy.get('load_weights_only', False) != resuming
+        assert policy.get('resume_buffer_min_transitions') == (10000 if resuming else None)
+
+    monkeypatch.setattr(train_bot, '_trainer', lambda _: train)
+    train_bot.main('chinese_chess')
+
+
+def test_unizero_learner_enables_world_model_priorities():
+    config, create_config = load_game_config('chinese_chess', 'unizero')
+    config.policy.update(cuda=False, device='cpu', use_priority=True)
+    config.policy.model.update(num_res_blocks=1, num_channels=16)
+    config.policy.model.world_model_cfg.device = 'cpu'
+    config = compile_config(config, auto=True, create_cfg=create_config, save_cfg=False)
+
+    policy = create_policy(config.policy, enable_field=['learn'])
+
+    assert policy._model.world_model.config.use_priority is True

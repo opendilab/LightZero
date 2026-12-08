@@ -21,6 +21,7 @@ from easydict import EasyDict
 
 from lzero.mcts.buffer import game_buffer_muzero
 from lzero.mcts.buffer.game_buffer_muzero import MuZeroGameBuffer
+from lzero.mcts.buffer.game_buffer_unizero import UniZeroGameBuffer
 
 
 def _make_buffer() -> MuZeroGameBuffer:
@@ -68,6 +69,40 @@ def test_muzero_bootstraps_only_valid_observations(monkeypatch, can_bootstrap):
     assert calls == ([1] if can_bootstrap else [])
     np.testing.assert_allclose(rewards, [[0.0, 1.0, 0.0]])
     np.testing.assert_allclose(values, [[0.5 if can_bootstrap else 0.0, 1.0, 0.0]])
+
+
+@pytest.mark.parametrize('buffer_class', [MuZeroGameBuffer, UniZeroGameBuffer])
+@pytest.mark.parametrize('terminal_reward', [-1.0, 0.0, 1.0])
+def test_full_game_bot_targets_skip_terminal_bootstrap(buffer_class, terminal_reward):
+    class Segment:
+        reward_segment = [0.0, 0.0, terminal_reward]
+        action_mask_segment = []
+        to_play_segment = [-1] * 3
+
+        def __len__(self):
+            return len(self.reward_segment)
+
+        def zero_obs(self):
+            return np.zeros((1, 1), dtype=np.float32)
+
+        def get_unroll_obs(self, *args):
+            pytest.fail('terminal bootstrap must not load observations')
+
+    config = _make_buffer()._cfg
+    config.update(
+        env_type='board_games', action_type='varied_action_space', discount_factor=1.0, td_steps=250,
+        num_unroll_steps=2, use_root_value=False, bootstrap_value_context=True,
+    )
+    buffer = buffer_class(config)
+    context = buffer._prepare_reward_value_context([0], [Segment()], [1], 3)
+    assert context[1] == [0, 0, 0]
+    if buffer_class is UniZeroGameBuffer:
+        assert context[-2:] == [[[]], [[]]]
+        rewards, values = buffer._compute_target_reward_value(context, None, None, None)
+    else:
+        rewards, values = buffer._compute_target_reward_value(context, None)
+    np.testing.assert_array_equal(rewards, [[0.0, terminal_reward, 0.0]])
+    np.testing.assert_array_equal(values, [[terminal_reward, terminal_reward, 0.0]])
 
 
 @pytest.mark.unittest
