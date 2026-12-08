@@ -168,7 +168,26 @@ python3<span class="w"> </span>-u<span class="w"> </span>zoo/atari/config/atari_
 python3<span class="w"> </span>-u<span class="w"> </span>zoo/board_games/tictactoe/config/tictactoe_muzero_bot_mode_config.py
 </pre></div>
 </div>
-<p>在探索 LightZero 的过程中，如有任何问题或疑问，请随时联系我们！</p>
+</section>
+<section id="id4">
+<h3>与内置中国象棋对手训练<a class="headerlink" href="#id4" title="Permalink to this heading"></a></h3>
+<p>在仓库根目录运行 MuZero 示例，对手为固定的随机策略。同一个入口也接受 <code class="docutils literal notranslate"><span class="pre">alphazero</span></code>。</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>-m<span class="w"> </span>zoo.board_games.chinese_chess.entry.train_random_bot<span class="w"> </span>muzero<span class="w"> </span>--max-env-step<span class="w"> </span><span class="m">10000</span><span class="w"> </span>--cpu
+</pre></div>
+</div>
+<p>训练参数与模型评估命令见<a class="reference external" href="https://github.com/opendilab/LightZero/blob/main/zoo/board_games/chinese_chess/README_zh.md">中国象棋说明</a>。</p>
+</section>
+<section id="id5">
+<h3>棋类采样吞吐与回放内存<a class="headerlink" href="#id5" title="Permalink to this heading"></a></h3>
+<ul class="simple">
+<li><p>AlphaZero 的 C++ 搜索会将就绪环境的叶节点合并成一批推理。棋局规则和环境回调仍在 CPU 执行。比较每秒采样步数时，可调整 <code class="docutils literal notranslate"><span class="pre">--collector-env-num</span></code> 并保持 <code class="docutils literal notranslate"><span class="pre">--num-simulations</span></code> 固定。</p></li>
+<li><p>MuZero 和 UniZero 的回放缓冲区将轨迹片段存放在内存中。<code class="docutils literal notranslate"><span class="pre">policy.replay_buffer_size</span></code> 以转移条数为单位，实际内存用量还取决于观测形状、堆叠帧数和片段的前瞻长度。</p></li>
+<li><p>LightZero 的 CI 使用标准 CPython。当前测试矩阵尚未覆盖 free-threaded CPython。</p></li>
+</ul>
+</section>
+<section id="efficientzero">
+<h3>EfficientZero 的相关实现<a class="headerlink" href="#efficientzero" title="Permalink to this heading"></a></h3>
+<p>Sampled EfficientZero 将 EfficientZero 与采样动作的树搜索结合，可用于连续动作空间或较大的离散动作空间。EfficientZero v2 的接入由 <a class="reference external" href="https://github.com/opendilab/LightZero/pull/461">PR #461</a> 跟踪。</p>
 </section>
 </section>
 </section>

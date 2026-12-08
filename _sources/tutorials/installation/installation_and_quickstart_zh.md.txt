@@ -83,4 +83,22 @@ cd LightZero
 python3 -u zoo/board_games/tictactoe/config/tictactoe_muzero_bot_mode_config.py
 ```
 
-在探索 LightZero 的过程中，如有任何问题或疑问，请随时联系我们！
+#### 与内置中国象棋对手训练
+
+在仓库根目录运行 MuZero 示例，对手为固定的随机策略。同一个入口也接受 `alphazero`。
+
+```bash
+python -m zoo.board_games.chinese_chess.entry.train_random_bot muzero --max-env-step 10000 --cpu
+```
+
+训练参数与模型评估命令见[中国象棋说明](https://github.com/opendilab/LightZero/blob/main/zoo/board_games/chinese_chess/README_zh.md)。
+
+#### 棋类采样吞吐与回放内存
+
+- AlphaZero 的 C++ 搜索会将就绪环境的叶节点合并成一批推理。棋局规则和环境回调仍在 CPU 执行。比较每秒采样步数时，可调整 `--collector-env-num` 并保持 `--num-simulations` 固定。
+- MuZero 和 UniZero 的回放缓冲区将轨迹片段存放在内存中。`policy.replay_buffer_size` 以转移条数为单位，实际内存用量还取决于观测形状、堆叠帧数和片段的前瞻长度。
+- LightZero 的 CI 使用标准 CPython。当前测试矩阵尚未覆盖 free-threaded CPython。
+
+#### EfficientZero 的相关实现
+
+Sampled EfficientZero 将 EfficientZero 与采样动作的树搜索结合，可用于连续动作空间或较大的离散动作空间。EfficientZero v2 的接入由 [PR #461](https://github.com/opendilab/LightZero/pull/461) 跟踪。
