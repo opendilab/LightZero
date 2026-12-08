@@ -97,6 +97,7 @@
     
   <h1>Source code for lzero.policy.muzero</h1><div class="highlight"><pre>
 <span></span><span class="kn">import</span><span class="w"> </span><span class="nn">copy</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">contextlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">nullcontext</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">List</span><span class="p">,</span> <span class="n">Dict</span><span class="p">,</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Tuple</span><span class="p">,</span> <span class="n">Union</span><span class="p">,</span> <span class="n">Optional</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
@@ -112,7 +113,7 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">lzero.mcts</span><span class="w"> </span><span class="kn">import</span> <span class="n">MuZeroMCTSCtree</span> <span class="k">as</span> <span class="n">MCTSCtree</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">lzero.mcts</span><span class="w"> </span><span class="kn">import</span> <span class="n">MuZeroMCTSPtree</span> <span class="k">as</span> <span class="n">MCTSPtree</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">lzero.model</span><span class="w"> </span><span class="kn">import</span> <span class="n">ImageTransforms</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">lzero.model.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">calculate_dormant_ratio</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">lzero.model.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">capture_dormant_ratio</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">lzero.policy</span><span class="w"> </span><span class="kn">import</span> <span class="n">scalar_transform</span><span class="p">,</span> <span class="n">InverseScalarTransform</span><span class="p">,</span> <span class="n">cross_entropy_loss</span><span class="p">,</span> <span class="n">phi_transform</span><span class="p">,</span> \
     <span class="n">DiscreteSupport</span><span class="p">,</span> <span class="n">to_torch_float_tensor</span><span class="p">,</span> <span class="n">mz_network_output_unpack</span><span class="p">,</span> <span class="n">select_action</span><span class="p">,</span> <span class="n">negative_cosine_similarity</span><span class="p">,</span> \
     <span class="n">prepare_obs</span><span class="p">,</span> <span class="n">configure_optimizers</span>
@@ -213,6 +214,7 @@
         <span class="n">eval_offline</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
         <span class="c1"># (bool) Whether to calculate the dormant ratio.</span>
         <span class="n">calculate_dormant_ratio</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">dormant_threshold</span><span class="o">=</span><span class="mf">1e-2</span><span class="p">,</span>
         <span class="c1"># (bool) Whether to analyze simulation normalization.</span>
         <span class="n">analysis_sim_norm</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
         <span class="c1"># (bool) Whether to analyze dormant ratio.</span>
@@ -533,16 +535,19 @@
         <span class="c1"># ==============================================================</span>
         <span class="c1"># the core initial_inference in MuZero policy.</span>
         <span class="c1"># ==============================================================</span>
-        <span class="n">network_output</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_learn_model</span><span class="o">.</span><span class="n">initial_inference</span><span class="p">(</span><span class="n">obs_batch</span><span class="p">)</span>
+        <span class="n">encoder_diagnostics</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">capture_dormant_ratio</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_learn_model</span><span class="o">.</span><span class="n">representation_network</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">dormant_threshold</span><span class="p">)</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">calculate_dormant_ratio</span> <span class="k">else</span> <span class="n">nullcontext</span><span class="p">()</span>
+        <span class="p">)</span>
+        <span class="k">with</span> <span class="n">encoder_diagnostics</span> <span class="k">as</span> <span class="n">encoder_ratios</span><span class="p">:</span>
+            <span class="n">network_output</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_learn_model</span><span class="o">.</span><span class="n">initial_inference</span><span class="p">(</span><span class="n">obs_batch</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">encoder_ratios</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">dormant_ratio_encoder</span> <span class="o">=</span> <span class="n">encoder_ratios</span><span class="p">[</span><span class="s1">'global'</span><span class="p">]</span>
 
         <span class="c1"># value_prefix shape: (batch_size, 10), the ``value_prefix`` at the first step is zero padding.</span>
         <span class="n">latent_state</span><span class="p">,</span> <span class="n">reward</span><span class="p">,</span> <span class="n">value</span><span class="p">,</span> <span class="n">policy_logits</span> <span class="o">=</span> <span class="n">mz_network_output_unpack</span><span class="p">(</span><span class="n">network_output</span><span class="p">)</span>
 
         <span class="c1"># ========= logging for analysis =========</span>
-        <span class="c1"># calculate dormant ratio of encoder</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">calculate_dormant_ratio</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">dormant_ratio_encoder</span> <span class="o">=</span> <span class="n">calculate_dormant_ratio</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_learn_model</span><span class="o">.</span><span class="n">representation_network</span><span class="p">,</span> <span class="n">obs_batch</span><span class="o">.</span><span class="n">detach</span><span class="p">(),</span>
-                                                           <span class="n">percentage</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">dormant_threshold</span><span class="p">)</span>
         <span class="c1"># calculate L2 norm of latent state</span>
         <span class="n">latent_state_l2_norms</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">norm</span><span class="p">(</span><span class="n">latent_state</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">latent_state</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="o">-</span><span class="mi">1</span><span class="p">),</span> <span class="n">p</span><span class="o">=</span><span class="mi">2</span><span class="p">,</span> <span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span>
         <span class="c1"># ========= logging for analysis ===============</span>
@@ -591,30 +596,15 @@
             <span class="c1"># unroll with the dynamics function: predict the next ``latent_state``, ``reward``,</span>
             <span class="c1"># given current ``latent_state`` and ``action``.</span>
             <span class="c1"># And then predict policy_logits and value with the prediction function.</span>
-            <span class="n">network_output</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_learn_model</span><span class="o">.</span><span class="n">recurrent_inference</span><span class="p">(</span><span class="n">latent_state</span><span class="p">,</span> <span class="n">action_batch</span><span class="p">[:,</span> <span class="n">step_k</span><span class="p">])</span>
+            <span class="n">dynamics_diagnostics</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="n">capture_dormant_ratio</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_learn_model</span><span class="o">.</span><span class="n">dynamics_network</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">dormant_threshold</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">step_k</span> <span class="o">==</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">num_unroll_steps</span> <span class="o">-</span> <span class="mi">1</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">calculate_dormant_ratio</span> <span class="k">else</span> <span class="n">nullcontext</span><span class="p">()</span>
+            <span class="p">)</span>
+            <span class="k">with</span> <span class="n">dynamics_diagnostics</span> <span class="k">as</span> <span class="n">dynamics_ratios</span><span class="p">:</span>
+                <span class="n">network_output</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_learn_model</span><span class="o">.</span><span class="n">recurrent_inference</span><span class="p">(</span><span class="n">latent_state</span><span class="p">,</span> <span class="n">action_batch</span><span class="p">[:,</span> <span class="n">step_k</span><span class="p">])</span>
+            <span class="k">if</span> <span class="n">dynamics_ratios</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">dormant_ratio_dynamics</span> <span class="o">=</span> <span class="n">dynamics_ratios</span><span class="p">[</span><span class="s1">'global'</span><span class="p">]</span>
             <span class="n">latent_state</span><span class="p">,</span> <span class="n">reward</span><span class="p">,</span> <span class="n">value</span><span class="p">,</span> <span class="n">policy_logits</span> <span class="o">=</span> <span class="n">mz_network_output_unpack</span><span class="p">(</span><span class="n">network_output</span><span class="p">)</span>
-
-            <span class="c1"># ========= logging for analysis ===============</span>
-            <span class="k">if</span> <span class="n">step_k</span> <span class="o">==</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">num_unroll_steps</span> <span class="o">-</span> <span class="mi">1</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">calculate_dormant_ratio</span><span class="p">:</span>
-                <span class="c1"># calculate dormant ratio of encoder</span>
-                <span class="n">action_tmp</span> <span class="o">=</span> <span class="n">action_batch</span><span class="p">[:,</span> <span class="n">step_k</span><span class="p">]</span>
-                <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">action_tmp</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span> <span class="o">==</span> <span class="mi">1</span><span class="p">:</span>
-                    <span class="n">action</span> <span class="o">=</span> <span class="n">action</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
-                <span class="c1"># transform action to one-hot encoding.</span>
-                <span class="c1"># action_one_hot shape: (batch_size, action_space_size), e.g., (8, 4)</span>
-                <span class="n">action_one_hot</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">action_tmp</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">policy_logits</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="n">action_tmp</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
-                <span class="c1"># transform action to torch.int64</span>
-                <span class="n">action_tmp</span> <span class="o">=</span> <span class="n">action_tmp</span><span class="o">.</span><span class="n">long</span><span class="p">()</span>
-                <span class="n">action_one_hot</span><span class="o">.</span><span class="n">scatter_</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="n">action_tmp</span><span class="p">,</span> <span class="mi">1</span><span class="p">)</span>
-                <span class="n">action_encoding_tmp</span> <span class="o">=</span> <span class="n">action_one_hot</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
-                <span class="n">action_encoding</span> <span class="o">=</span> <span class="n">action_encoding_tmp</span><span class="o">.</span><span class="n">expand</span><span class="p">(</span>
-                    <span class="n">latent_state</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">policy_logits</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">],</span> <span class="n">latent_state</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">2</span><span class="p">],</span> <span class="n">latent_state</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">3</span><span class="p">]</span>
-                <span class="p">)</span>
-                <span class="n">state_action_encoding</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">((</span><span class="n">latent_state</span><span class="p">,</span> <span class="n">action_encoding</span><span class="p">),</span> <span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">dormant_ratio_dynamics</span> <span class="o">=</span> <span class="n">calculate_dormant_ratio</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_learn_model</span><span class="o">.</span><span class="n">dynamics_network</span><span class="p">,</span>
-                                                                <span class="n">state_action_encoding</span><span class="o">.</span><span class="n">detach</span><span class="p">(),</span>
-                                                                <span class="n">percentage</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_cfg</span><span class="o">.</span><span class="n">dormant_threshold</span><span class="p">)</span>
-            <span class="c1"># ========= logging for analysis ===============</span>
 
             <span class="c1"># transform the scaled value or its categorical representation to its original value,</span>
             <span class="c1"># i.e. h^(-1)(.) function in paper https://arxiv.org/pdf/1805.11593.pdf.</span>
