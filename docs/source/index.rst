@@ -23,6 +23,8 @@ Related research papers include:
     tutorials/algos/customize_algos
     tutorials/algos/async_pipeline_muzero_unizero
     tutorials/algos/unizero_ppo
+    tutorials/algos/unizero_mspacman_10m
+    tutorials/algos/unizero_pong_parallel_search
     tutorials/envs/customize_envs
     tutorials/config/config
     tutorials/logs/logs

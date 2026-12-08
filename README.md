@@ -37,8 +37,8 @@ English | [简体中文 (Simplified Chinese)](README.zh.md) | [Documentation](ht
 
 ## News
 
-- [2026.12] Fixed known bugs affecting long-run UniZero Atari training performance and added parallel search within MCTS trees.
-- [2026.02] 🔥 The ScaleZero paper has been accepted as a conference paper at ICLR 2026: [One Model for All Tasks: Leveraging Efficient World Models in Multi-Task Planning](https://arxiv.org/abs/2509.07945).
+- [2026.12] 🔥 Fixed known bugs affecting long-run UniZero Atari training performance and added parallel search within MCTS trees.
+- [2026.02] The ScaleZero paper has been accepted as a conference paper at ICLR 2026: [One Model for All Tasks: Leveraging Efficient World Models in Multi-Task Planning](https://arxiv.org/abs/2509.07945).
 - [2025.08] The [ReZero paper](https://openreview.net/forum?id=F9Y7j3AJTu) has been accepted by the CoRL 2025 RemembeRL workshop.
 - [2025.06] The [UniZero paper](https://openreview.net/forum?id=Gl6dF9soQo) has been accepted by Transactions on Machine Learning Research (TMLR 2025).
 - [2023.09] The [LightZero paper](https://proceedings.neurips.cc/paper_files/paper/2023/hash/765043fe026f7d704c96cec027f13843-Abstract-Datasets_and_Benchmarks.html) has been accepted as a Spotlight Presentation at the NeurIPS 2023 Datasets and Benchmarks Track.
