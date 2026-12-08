@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import List, Optional
 
 import torch
 import torch.nn as nn
@@ -306,7 +306,8 @@ class SampledUniZeroModel(nn.Module):
         print(f'{"=" * 80}\n')
 
     def initial_inference(self, obs_batch: torch.Tensor, action_batch: Optional[torch.Tensor] = None, 
-                          current_obs_batch: Optional[torch.Tensor] = None, start_pos: int = 0) -> MZNetworkOutput:
+                          current_obs_batch: Optional[torch.Tensor] = None, start_pos: int = 0,
+                          ready_env_id: Optional[List[int]] = None) -> MZNetworkOutput:
         """
         Overview:
             Initial inference of the UniZero model, which is the first step of the UniZero model.
@@ -318,6 +319,7 @@ class SampledUniZeroModel(nn.Module):
             - action_batch (:obj:`Optional[torch.Tensor]`): The actions taken, defaults to None.
             - current_obs_batch (:obj:`Optional[torch.Tensor]`): The current observations, defaults to None.
             - start_pos (:obj:`int`): The starting position for inference, defaults to 0.
+            - ready_env_id (:obj:`Optional[List[int]]`): Cache slots for the batch's environments.
         
         Returns (MZNetworkOutput):
             - value (:obj:`torch.Tensor`): The output value of input state to help policy improvement and evaluation.
@@ -334,7 +336,9 @@ class SampledUniZeroModel(nn.Module):
                 latent state, W_ is the width of latent state.
          """
         batch_size = obs_batch.size(0)
-        obs_act_dict = {'obs': obs_batch, 'action': action_batch, 'current_obs': current_obs_batch}
+        obs_act_dict = {
+            'obs': obs_batch, 'action': action_batch, 'current_obs': current_obs_batch, 'ready_env_id': ready_env_id,
+        }
         _, obs_token, logits_rewards, logits_policy, logits_value = self.world_model.forward_initial_inference(obs_act_dict, start_pos)
         latent_state, reward, policy_logits, value = obs_token, logits_rewards, logits_policy, logits_value
         policy_logits = policy_logits.squeeze(1)
