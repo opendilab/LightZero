@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html class="writer-html5" lang="en">
+<head>
+  <meta charset="utf-8" /><meta name="generator" content="Docutils 0.19: https://docutils.sourceforge.io/" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Parallel Tree Search in UniZero with Atari Pong &mdash; LightZero 0.3.0 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../../_static/pygments.css" />
+      <link rel="stylesheet" type="text/css" href="../../_static/css/theme.css" />
+      <link rel="stylesheet" type="text/css" href="../../_static/css/style.css" />
+
+  
+  <!--[if lt IE 9]>
+    <script src="../../_static/js/html5shiv.min.js"></script>
+  <![endif]-->
+  
+        <script src="../../_static/jquery.js"></script>
+        <script src="../../_static/_sphinx_javascript_frameworks_compat.js"></script>
+        <script data-url_root="../../" id="documentation_options" src="../../_static/documentation_options.js"></script>
+        <script src="../../_static/doctools.js"></script>
+        <script src="../../_static/sphinx_highlight.js"></script>
+    <script src="../../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../../genindex.html" />
+    <link rel="search" title="Search" href="../../search.html" />
+    <link rel="next" title="How to Customize Your Environments in LightZero?" href="../envs/customize_envs.html" />
+    <link rel="prev" title="Long-Run UniZero Training on Atari MsPacman" href="unizero_mspacman_10m.html" />
+    <link href="../../_static/css/style.css" rel="stylesheet" type="text/css">
+
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../../index.html" class="icon icon-home">
+            LightZero
+          </a>
+              <div class="version">
+                0.3
+              </div>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Tutorials</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../installation/installation_and_quickstart.html">Installation and Quick Start Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="customize_algos.html">How to Customize Your Algorithms in LightZero?</a></li>
+<li class="toctree-l1"><a class="reference internal" href="async_pipeline_muzero_unizero.html">MuZero / UniZero Async Segment Pipeline</a></li>
+<li class="toctree-l1"><a class="reference internal" href="unizero_ppo.html">UniZero + PPO</a></li>
+<li class="toctree-l1"><a class="reference internal" href="unizero_mspacman_10m.html">Long-Run UniZero Training on Atari MsPacman</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Parallel Tree Search in UniZero with Atari Pong</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="#background">Background</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#related-work">Related Work</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#implementation">Implementation</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#sibling-prefetch">Sibling prefetch</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#batched-leaf-selection-in-a-shared-tree">Batched leaf selection in a shared tree</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="#pong-results">Pong Results</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#search-timing-at-fixed-weights">Search timing at fixed weights</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#training-from-scratch-and-held-out-evaluation">Training from scratch and held-out evaluation</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="#reproduction">Reproduction</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#train-from-scratch">Train from scratch</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#time-search-and-evaluate-on-held-out-seeds">Time search and evaluate on held-out seeds</a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../envs/customize_envs.html">How to Customize Your Environments in LightZero?</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../config/config.html">How to Set Configuration Files in LightZero</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../logs/logs.html">LightZero’s Logging and Monitoring System</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">API Documentation</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../../api_doc/agent/index.html">Agent</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../api_doc/config/index.html">Config</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../api_doc/entry/index.html">Entry</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../api_doc/envs/index.html">Envs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../api_doc/mcts/index.html">MCTS</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../api_doc/model/index.html">Model</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../api_doc/policy/index.html">Policy</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../api_doc/worker/index.html">Worker</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../../index.html">LightZero</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../../index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">Parallel Tree Search in UniZero with Atari Pong</li>
+      <li class="wy-breadcrumbs-aside">
+            <a href="../../_sources/tutorials/algos/unizero_pong_parallel_search.md.txt" rel="nofollow"> View page source</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+    
+    
+  <section id="parallel-tree-search-in-unizero-with-atari-pong">
+<h1>Parallel Tree Search in UniZero with Atari Pong<a class="headerlink" href="#parallel-tree-search-in-unizero-with-atari-pong" title="Permalink to this heading"></a></h1>
+<p><a class="reference internal" href="unizero_pong_parallel_search_zh.html"><span class="doc">简体中文</span></a></p>
+<section id="background">
+<h2>Background<a class="headerlink" href="#background" title="Permalink to this heading"></a></h2>
+<p>UniZero runs MCTS for each environment decision. A serial visit selects an edge, calls the world model, and backs up the result. Cross-environment batching lets a GPU process edges from different trees. Within each tree, the next serial visit waits for the previous backup. Preparing several requests from one tree increases the work per inference batch and reduces small model calls and CPU/GPU synchronization. <a class="reference external" href="https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/mcts/tree_search/mcts_ctree.py">Serial and batched search entry points</a></p>
+<p>The Pong example measures search time at fixed weights and evaluates final checkpoints from runs trained from scratch. All modes use 25 visits for collection and 50 for evaluation.</p>
+</section>
+<section id="related-work">
+<h2>Related Work<a class="headerlink" href="#related-work" title="Permalink to this heading"></a></h2>
+<p>Chaslot et al. distinguish three approaches by where parallel work starts and which searches share a tree. <a class="reference external" href="https://doi.org/10.1007/978-3-540-87608-3_6">Parallel Monte-Carlo Tree Search</a></p>
+<ul class="simple">
+<li><p><strong>LeafP (leaf parallelization)</strong> runs multiple rollouts from the same selected leaf.</p></li>
+<li><p><strong>TreeP (tree parallelization)</strong> lets multiple simulations share a search tree. Virtual loss commonly disperses in-flight visits.</p></li>
+<li><p><strong>RootP (root parallelization)</strong> builds independent trees from the same starting position and combines their root action statistics at the end.</p></li>
+</ul>
+<p><strong>WU-UCT</strong> includes outstanding simulations in its exploration counts, which corresponds to the pending visits below. <strong>Batch MCTS</strong> groups model predictions for multiple nodes, manages predictions separately from tree statistics, and discusses selection heuristics such as Virtual Mean. <a class="reference external" href="https://arxiv.org/abs/1810.11755">WU-UCT</a> · <a class="reference external" href="https://arxiv.org/abs/2104.04278">Batch MCTS</a> · <a class="reference external" href="https://arxiv.org/abs/2006.08785">Analysis of parallel search error</a></p>
+<p>Lc0 uses spare capacity in a batch to prefetch predictions. Mctx applies <code class="docutils literal notranslate"><span class="pre">vmap</span></code> across independent roots. <a class="reference external" href="https://github.com/LeelaChessZero/lc0/blob/master/src/search/classic/search.cc">Lc0</a> · <a class="reference external" href="https://github.com/google-deepmind/mctx/blob/main/mctx/_src/search.py">Mctx</a></p>
+</section>
+<section id="implementation">
+<h2>Implementation<a class="headerlink" href="#implementation" title="Permalink to this heading"></a></h2>
+<p>Both modes collect edges to predict from the current search trees. Each request consists of the parent node’s observation–action history tokens and the outgoing action. The scheduler groups requests by history length for GPU inference. Each prediction yields an immediate reward, a successor representation, and the successor’s policy and value. In the default 20-token context, a full parent history retains 17 tokens. The model appends the action for transition prediction, then appends the successor to get the 19 tokens used for policy and value. <a class="reference external" href="https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/mcts/tree_search/unizero_batched_search.py">Inference batching and scheduling</a> · <a class="reference external" href="https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/model/unizero_world_models/world_model.py">World model</a></p>
+<p><img alt="Sibling prefetch backs up A1 and caches predictions for A2 and A3. Batched leaf selection reserves L1 through L4 and backs up each leaf after inference." src="../../_images/unizero_tree_search_batches_en.svg" /></p>
+<section id="sibling-prefetch">
+<h3>Sibling prefetch<a class="headerlink" href="#sibling-prefetch" title="Permalink to this heading"></a></h3>
+<p>At width 3, PUCT still selects one edge at a time. In the diagram, a cache miss for <code class="docutils literal notranslate"><span class="pre">A1</span></code> triggers a batch with <code class="docutils literal notranslate"><span class="pre">A1</span></code> and up to two unvisited legal edges with high priors under the same parent, <code class="docutils literal notranslate"><span class="pre">A2</span></code> and <code class="docutils literal notranslate"><span class="pre">A3</span></code>. This visit expands and backs up <code class="docutils literal notranslate"><span class="pre">A1</span></code>. Search caches the other predictions by root, parent, and action and reuses them when it selects the corresponding edges. Prefetching can reduce the number of inference batches while computing some predictions that the search may never use. <a class="reference external" href="https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/mcts/tree_search/unizero_batched_search.py">Prefetch scheduler</a> · <a class="reference external" href="https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/mcts/tests/test_unizero_sibling_search.py">Serial and batched search tests</a></p>
+</section>
+<section id="batched-leaf-selection-in-a-shared-tree">
+<h3>Batched leaf selection in a shared tree<a class="headerlink" href="#batched-leaf-selection-in-a-shared-tree" title="Permalink to this heading"></a></h3>
+<p>This is a <strong>synchronous batched form of TreeP</strong>. Each round selects several unexpanded leaves in a shared tree. The leaves can have different parents and depths. Width 4 selects <code class="docutils literal notranslate"><span class="pre">min(4,</span> <span class="pre">remaining</span> <span class="pre">visits,</span> <span class="pre">available</span> <span class="pre">leaves)</span></code> leaves per tree per round. With 25 visits and enough leaves each round, that gives six rounds of four and a final round of one.</p>
+<p>Selecting <code class="docutils literal notranslate"><span class="pre">s</span> <span class="pre">→</span> <span class="pre">A</span> <span class="pre">→</span> <span class="pre">L1</span></code> reserves a pending visit along the path, and subsequent selections in the same round skip <code class="docutils literal notranslate"><span class="pre">L1</span></code>. If <code class="docutils literal notranslate"><span class="pre">A</span></code> has five completed visits, the root uses <code class="docutils literal notranslate"><span class="pre">5</span> <span class="pre">+</span> <span class="pre">1</span> <span class="pre">=</span> <span class="pre">6</span></code> visits in the PUCT exploration term for <code class="docutils literal notranslate"><span class="pre">A</span></code>. Values and their normalization use completed backups. The next selection can follow <code class="docutils literal notranslate"><span class="pre">A</span></code> to <code class="docutils literal notranslate"><span class="pre">L3</span></code> or <code class="docutils literal notranslate"><span class="pre">B</span></code> to <code class="docutils literal notranslate"><span class="pre">L2</span></code>. Selection backtracks when a branch runs out of available leaves. <a class="reference external" href="https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/mcts/ctree/ctree_muzero/lib/cnode.cpp">C++ selection and backup</a></p>
+<p>Once inference finishes, each selected leaf expands and backs up exactly once. The next round uses the updated tree. Leaves selected within one batch share the values from before its backups, so the batch width can change root visit distributions. Batching across environments keeps separate statistics for each tree. <a class="reference external" href="https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/mcts/tree_search/unizero_batched_search.py">Batch commit</a></p>
+</section>
+</section>
+<section id="pong-results">
+<h2>Pong Results<a class="headerlink" href="#pong-results" title="Permalink to this heading"></a></h2>
+<section id="search-timing-at-fixed-weights">
+<h3>Search timing at fixed weights<a class="headerlink" href="#search-timing-at-fixed-weights" title="Permalink to this heading"></a></h3>
+<p>We replayed the same ALE actions with the same GPU and the 281,341-step checkpoint, using environment seeds 733001–733006. Each budget timed 64 batches after four warm-up batches, for 384 decisions. Each setting ran twice in interleaved order. The table reports the median total search time, including selection, inference, transfer, and backup.</p>
+<table class="docutils">
+<thead>
+<tr><th scope="col">Search mode</th><th scope="col">25 visits</th><th scope="col">50 visits</th></tr>
+</thead>
+<tbody>
+<tr><td>Serial</td><td>10.27 s</td><td>21.45 s</td></tr>
+<tr><td>Sibling prefetch, width 3</td><td>3.54 s · <strong>2.90×</strong></td><td>6.62 s · <strong>3.24×</strong></td></tr>
+<tr><td>Batched leaf selection, width 2</td><td>3.10 s · <strong>3.32×</strong></td><td>5.82 s · <strong>3.68×</strong></td></tr>
+<tr><td>Batched leaf selection, width 3</td><td>2.18 s · <strong>4.71×</strong></td><td>4.30 s · <strong>4.99×</strong></td></tr>
+<tr><td>Batched leaf selection, width 4</td><td>1.77 s · <strong>5.79×</strong></td><td>3.39 s · <strong>6.33×</strong></td></tr>
+</tbody>
+</table><p>Sibling prefetch at width 3 matched serial search on 384/384 top actions and 382/384 root visit distributions at both budgets. Batched leaf selection at width 4 matched 333/384 and 362/384 top actions at 25 and 50 visits, respectively.</p>
+<p>In full games on separate seeds 912031–912036 with the same weights, serial, prefetch at width 3, and batched leaf selection at width 4 averaged <strong>19.00, 19.00, and 18.17</strong>. All games finished before the time limit. Paired timings on these games showed a per-decision search speedup of 3.70× for prefetch and 4.64× for batched leaf selection.</p>
+</section>
+<section id="training-from-scratch-and-held-out-evaluation">
+<h3>Training from scratch and held-out evaluation<a class="headerlink" href="#training-from-scratch-and-held-out-evaluation" title="Permalink to this heading"></a></h3>
+<p>The three runs trained from scratch with seed 0 and a budget of 400k decisions, with an early exit at a six-game mean score of 19. Evaluations recorded six raw full-game scores about every 20k decisions, with a cap of 12,000 decisions per game. The budget check runs at collection batch boundaries.</p>
+<table class="docutils">
+<thead>
+<tr><th scope="col">Training search</th><th scope="col">Final steps</th><th scope="col">Final six-game mean</th></tr>
+</thead>
+<tbody>
+<tr><td>Serial</td><td>401,518</td><td>15.67</td></tr>
+<tr><td>Sibling prefetch, width 3</td><td>340,068</td><td>19.83</td></tr>
+<tr><td>Batched leaf selection, width 4</td><td>121,251</td><td>19.00</td></tr>
+</tbody>
+</table><p>We evaluated each final checkpoint on the same six held-out seeds 284031–284036, with 50 visits per decision. Parentheses show how many games reached the time limit.</p>
+<table class="docutils">
+<thead>
+<tr><th scope="col">Training search</th><th scope="col">Evaluation with training mode</th><th scope="col">Serial evaluation of the same weights</th></tr>
+</thead>
+<tbody>
+<tr><td>Serial</td><td>15.67 (0)</td><td>Same</td></tr>
+<tr><td>Sibling prefetch, width 3</td><td>18.50 (1)</td><td>11.17 (2)</td></tr>
+<tr><td>Batched leaf selection, width 4</td><td>15.00 (1)</td><td>19.33 (0)</td></tr>
+</tbody>
+</table><p>The same weights can score differently with a different search mode. To compare checkpoints, use the same evaluation search settings, seeds, and time limit, and record how many games reach that limit.</p>
+</section>
+</section>
+<section id="reproduction">
+<h2>Reproduction<a class="headerlink" href="#reproduction" title="Permalink to this heading"></a></h2>
+<section id="train-from-scratch">
+<h3>Train from scratch<a class="headerlink" href="#train-from-scratch" title="Permalink to this heading"></a></h3>
+<p>Both batching options support the single-task history TD5 recipe with discrete actions, one observation token, and absolute positional encodings. Batched leaf selection supports single-player environments. Both widths default to 1 and use serial C++ search in that configuration. Set one option above 1 per run. Build the extensions at the repository root, then run the desired configuration. <a class="reference internal" href="unizero_mspacman_10m.html"><span class="doc">Checkpoint recovery</span></a></p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>setup.py<span class="w"> </span>build_ext<span class="w"> </span>--inplace
+python<span class="w"> </span>-m<span class="w"> </span>zoo.atari.config.atari_unizero_config<span class="w"> </span>--env<span class="w"> </span>ALE/Pong-v5<span class="w"> </span>--seed<span class="w"> </span><span class="m">0</span><span class="w"> </span>--mcts-sibling-batch-size<span class="w"> </span><span class="m">3</span>
+python<span class="w"> </span>-m<span class="w"> </span>zoo.atari.config.atari_unizero_config<span class="w"> </span>--env<span class="w"> </span>ALE/Pong-v5<span class="w"> </span>--seed<span class="w"> </span><span class="m">0</span><span class="w"> </span>--mcts-leaf-batch-size<span class="w"> </span><span class="m">4</span>
+</pre></div>
+</div>
+</section>
+<section id="time-search-and-evaluate-on-held-out-seeds">
+<h3>Time search and evaluate on held-out seeds<a class="headerlink" href="#time-search-and-evaluate-on-held-out-seeds" title="Permalink to this heading"></a></h3>
+<p>Set <code class="docutils literal notranslate"><span class="pre">RUN_DIR</span></code> and <code class="docutils literal notranslate"><span class="pre">CHECKPOINT</span></code> to the training output directory and checkpoint path. Use the same GPU across modes. Serial search first records the actions applied to ALE. The other modes search on that same trajectory. Each run warms up for four batches and accumulates the following 64 in <code class="docutils literal notranslate"><span class="pre">tree_seconds</span></code>. Run each setting twice in interleaved order and take the median to reproduce the table. <a class="reference external" href="https://github.com/opendilab/LightZero/blob/v0.3.0/zoo/atari/benchmarks/unizero_search.py">Benchmark script</a></p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="o">(</span>
+<span class="w">    </span><span class="nb">set</span><span class="w"> </span>-e
+<span class="w">    </span><span class="nv">search_args</span><span class="o">=(</span>--config<span class="w"> </span><span class="s2">"</span><span class="nv">$RUN_DIR</span><span class="s2">/total_config.py"</span><span class="w"> </span>--checkpoint<span class="w"> </span><span class="s2">"</span><span class="nv">$CHECKPOINT</span><span class="s2">"</span>
+<span class="w">                 </span>--device<span class="w"> </span>cuda<span class="w"> </span>--seed<span class="w"> </span><span class="m">733001</span><span class="w"> </span>--max-batches<span class="w"> </span><span class="m">68</span><span class="w"> </span>--warmup<span class="w"> </span><span class="m">4</span><span class="o">)</span>
+<span class="w">    </span><span class="k">for</span><span class="w"> </span>visits<span class="w"> </span><span class="k">in</span><span class="w"> </span><span class="m">25</span><span class="w"> </span><span class="m">50</span><span class="p">;</span><span class="w"> </span><span class="k">do</span>
+<span class="w">        </span><span class="nv">trace</span><span class="o">=</span><span class="s2">"pong-serial-</span><span class="nv">$visits</span><span class="s2">.json"</span>
+<span class="w">        </span>python<span class="w"> </span>-m<span class="w"> </span>zoo.atari.benchmarks.unizero_search<span class="w"> </span><span class="s2">"</span><span class="si">${</span><span class="nv">search_args</span><span class="p">[@]</span><span class="si">}</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">            </span>--simulations<span class="w"> </span><span class="s2">"</span><span class="nv">$visits</span><span class="s2">"</span><span class="w"> </span>--record-actions<span class="w"> </span>--output<span class="w"> </span><span class="s2">"</span><span class="nv">$trace</span><span class="s2">"</span>
+
+<span class="w">        </span><span class="k">for</span><span class="w"> </span>mode<span class="w"> </span><span class="k">in</span><span class="w"> </span><span class="s1">'prefetch-3 --width 3'</span><span class="w"> </span><span class="s1">'leaf-batch-2 --leaf-width 2'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">                    </span><span class="s1">'leaf-batch-3 --leaf-width 3'</span><span class="w"> </span><span class="s1">'leaf-batch-4 --leaf-width 4'</span><span class="p">;</span><span class="w"> </span><span class="k">do</span>
+<span class="w">            </span><span class="nb">read</span><span class="w"> </span>-r<span class="w"> </span>name<span class="w"> </span>option<span class="w"> </span>width<span class="w"> </span><span class="o">&lt;&lt;&lt;</span><span class="w"> </span><span class="s2">"</span><span class="nv">$mode</span><span class="s2">"</span>
+<span class="w">            </span>python<span class="w"> </span>-m<span class="w"> </span>zoo.atari.benchmarks.unizero_search<span class="w"> </span><span class="s2">"</span><span class="si">${</span><span class="nv">search_args</span><span class="p">[@]</span><span class="si">}</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">                </span>--simulations<span class="w"> </span><span class="s2">"</span><span class="nv">$visits</span><span class="s2">"</span><span class="w"> </span><span class="s2">"</span><span class="nv">$option</span><span class="s2">"</span><span class="w"> </span><span class="s2">"</span><span class="nv">$width</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">                </span>--replay-actions<span class="w"> </span><span class="s2">"</span><span class="nv">$trace</span><span class="s2">"</span><span class="w"> </span>--output<span class="w"> </span><span class="s2">"pong-</span><span class="nv">$name</span><span class="s2">-</span><span class="nv">$visits</span><span class="s2">.json"</span>
+<span class="w">        </span><span class="k">done</span>
+<span class="w">    </span><span class="k">done</span>
+<span class="o">)</span>
+</pre></div>
+</div>
+<p>Held-out evaluation lets the policy choose actions and reports each game’s raw score, decision count, and time-limit flag. To compare search modes, reuse the checkpoint and seeds and adjust <code class="docutils literal notranslate"><span class="pre">--width</span></code> or <code class="docutils literal notranslate"><span class="pre">--leaf-width</span></code>.</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>-m<span class="w"> </span>zoo.atari.benchmarks.unizero_search<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--config<span class="w"> </span><span class="s2">"</span><span class="nv">$RUN_DIR</span><span class="s2">/total_config.py"</span><span class="w"> </span>--checkpoint<span class="w"> </span><span class="s2">"</span><span class="nv">$CHECKPOINT</span><span class="s2">"</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--seed<span class="w"> </span><span class="m">284031</span><span class="w"> </span>--simulations<span class="w"> </span><span class="m">50</span><span class="w"> </span>--leaf-width<span class="w"> </span><span class="m">4</span><span class="w"> </span>--output<span class="w"> </span>pong-leaf-batch-4-heldout.json
+</pre></div>
+</div>
+</section>
+</section>
+</section>
+
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="unizero_mspacman_10m.html" class="btn btn-neutral float-left" title="Long-Run UniZero Training on Atari MsPacman" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="../envs/customize_envs.html" class="btn btn-neutral float-right" title="How to Customize Your Environments in LightZero?" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2023, OpenDILab Contributors.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

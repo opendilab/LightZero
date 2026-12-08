@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html class="writer-html5" lang="en">
+<head>
+  <meta charset="utf-8" /><meta name="generator" content="Docutils 0.19: https://docutils.sourceforge.io/" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Long-Run UniZero Training on Atari MsPacman &mdash; LightZero 0.3.0 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../../_static/pygments.css" />
+      <link rel="stylesheet" type="text/css" href="../../_static/css/theme.css" />
+      <link rel="stylesheet" type="text/css" href="../../_static/css/style.css" />
+
+  
+  <!--[if lt IE 9]>
+    <script src="../../_static/js/html5shiv.min.js"></script>
+  <![endif]-->
+  
+        <script src="../../_static/jquery.js"></script>
+        <script src="../../_static/_sphinx_javascript_frameworks_compat.js"></script>
+        <script data-url_root="../../" id="documentation_options" src="../../_static/documentation_options.js"></script>
+        <script src="../../_static/doctools.js"></script>
+        <script src="../../_static/sphinx_highlight.js"></script>
+    <script src="../../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../../genindex.html" />
+    <link rel="search" title="Search" href="../../search.html" />
+    <link rel="next" title="Parallel Tree Search in UniZero with Atari Pong" href="unizero_pong_parallel_search.html" />
+    <link rel="prev" title="UniZero + PPO" href="unizero_ppo.html" />
+    <link href="../../_static/css/style.css" rel="stylesheet" type="text/css">
+
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../../index.html" class="icon icon-home">
+            LightZero
+          </a>
+              <div class="version">
+                0.3
+              </div>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Tutorials</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../installation/installation_and_quickstart.html">Installation and Quick Start Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="customize_algos.html">How to Customize Your Algorithms in LightZero?</a></li>
+<li class="toctree-l1"><a class="reference internal" href="async_pipeline_muzero_unizero.html">MuZero / UniZero Async Segment Pipeline</a></li>
+<li class="toctree-l1"><a class="reference internal" href="unizero_ppo.html">UniZero + PPO</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Long-Run UniZero Training on Atari MsPacman</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="#background">Background</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#training-issues-and-fixes">Training Issues and Fixes</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#collection-lost-history-after-cache-resets">Collection lost history after cache resets</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#training-search-and-value-targets-used-different-histories">Training, search, and value targets used different histories</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#replay-dropped-valid-targets-at-segment-ends">Replay dropped valid targets at segment ends</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#reward-scale-and-td-horizon">Reward scale and TD horizon</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="#efficiency-options">Efficiency Options</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#results">Results</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#aligning-transition-history">Aligning transition history</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#learner-and-search-timings">Learner and search timings</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="#quick-start">Quick Start</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#start-training">Start training</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#resume-training-and-evaluate-on-held-out-seeds">Resume training and evaluate on held-out seeds</a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="unizero_pong_parallel_search.html">Parallel Tree Search in UniZero with Atari Pong</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../envs/customize_envs.html">How to Customize Your Environments in LightZero?</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../config/config.html">How to Set Configuration Files in LightZero</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../logs/logs.html">LightZero’s Logging and Monitoring System</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">API Documentation</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../../api_doc/agent/index.html">Agent</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../api_doc/config/index.html">Config</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../api_doc/entry/index.html">Entry</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../api_doc/envs/index.html">Envs</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../api_doc/mcts/index.html">MCTS</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../api_doc/model/index.html">Model</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../api_doc/policy/index.html">Policy</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../api_doc/worker/index.html">Worker</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../../index.html">LightZero</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../../index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">Long-Run UniZero Training on Atari MsPacman</li>
+      <li class="wy-breadcrumbs-aside">
+            <a href="../../_sources/tutorials/algos/unizero_mspacman_10m.md.txt" rel="nofollow"> View page source</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+    
+    
+  <section id="long-run-unizero-training-on-atari-mspacman">
+<h1>Long-Run UniZero Training on Atari MsPacman<a class="headerlink" href="#long-run-unizero-training-on-atari-mspacman" title="Permalink to this heading"></a></h1>
+<p><a class="reference internal" href="unizero_mspacman_10m_zh.html"><span class="doc">简体中文</span></a></p>
+<section id="background">
+<h2>Background<a class="headerlink" href="#background" title="Permalink to this heading"></a></h2>
+<p>UniZero can reach a six-game mean of 19 on Pong. On MsPacman, the MuZero baseline improved over the measured windows within its 10M-step budget. The UniZero curves showed plateaus and declines. Inferring ghost motion requires a sequence of observations and actions. With a single RGB frame as input, UniZero relies on its history window and replay targets built from that same context. Step counts refer to environment decisions, each with an action repeat of four frames.</p>
+</section>
+<section id="training-issues-and-fixes">
+<h2>Training Issues and Fixes<a class="headerlink" href="#training-issues-and-fixes" title="Permalink to this heading"></a></h2>
+<section id="collection-lost-history-after-cache-resets">
+<h3>Collection lost history after cache resets<a class="headerlink" href="#collection-lost-history-after-cache-resets" title="Permalink to this heading"></a></h3>
+<p>Weight updates and periodic cache clears invalidate the collector’s key-value (KV) cache. Searching from the cleared cache shortens the history visible to the root. The collector keeps recent observations and actions and rebuilds the window with the current weights before searching. Search caches context by tree node so that nodes reached through different histories retain their own inference state. <a class="reference external" href="https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/policy/unizero.py">Collector history recovery</a> · <a class="reference external" href="https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/mcts/tree_search/mcts_ctree.py">Search cache</a></p>
+</section>
+<section id="training-search-and-value-targets-used-different-histories">
+<h3>Training, search, and value targets used different histories<a class="headerlink" href="#training-search-and-value-targets-used-different-histories" title="Permalink to this heading"></a></h3>
+<p>A sampled replay fragment started without the observations and actions preceding it. Online search had access to those observations and actions. Training now retrieves the preceding data from replay and uses the online window. The policy and value heads read through the current observation. Reward and successor predictions also read the action being evaluated. Training supervises them with the action taken, its reward, and the next observation. The target network uses replay history when estimating the bootstrap value for a TD target. <a class="reference external" href="https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/model/unizero_world_models/reanalysis_context.py">Learner windows</a> · <a class="reference external" href="https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/mcts/buffer/game_buffer_unizero.py">Replay prefixes and TD targets</a></p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>Observed history h[t] = (..., o[t-1], a[t-1], o[t])
+Decision window at h[t]           → policy and value
+Transition window at h[t] + a[t]  → reward r[t] and encoded successor o[t+1]
+Decision window at h[t+5]         → TD(5) bootstrap value when available
+</pre></div>
+</div>
+</section>
+<section id="replay-dropped-valid-targets-at-segment-ends">
+<h3>Replay dropped valid targets at segment ends<a class="headerlink" href="#replay-dropped-valid-targets-at-segment-ends" title="Permalink to this heading"></a></h3>
+<p>The old replay rule reserved a fixed number of unroll and TD steps at the end of nonterminal storage segments. This excluded some observed transitions. An action owned by the segment now trains reward and successor predictions when a real reward and next observation are available, including the transition into the final observation. Value targets use separate checks for termination and future observations. <a class="reference external" href="https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/mcts/buffer/game_buffer.py">Replay boundary implementation</a> · <a class="reference external" href="https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/mcts/tests/test_unizero_replay_boundaries.py">Boundary regression tests</a></p>
+<ul class="simple">
+<li><p><strong>True termination</strong> uses discounted rewards through the terminal step. Losing a life counts as termination for episodic-life collection.</p></li>
+<li><p><strong>Storage cuts or time limits</strong> can use five observed rewards and <code class="docutils literal notranslate"><span class="pre">o[t+5]</span></code> to form the target. Add <code class="docutils literal notranslate"><span class="pre">γ^5</span> <span class="pre">×</span> <span class="pre">V_target(h[t+5])</span></code> to the discounted reward sum. The final observation of a nonterminal segment can supply this bootstrap value. Positions without the required data are masked.</p></li>
+</ul>
+</section>
+<section id="reward-scale-and-td-horizon">
+<h3>Reward scale and TD horizon<a class="headerlink" href="#reward-scale-and-td-horizon" title="Permalink to this heading"></a></h3>
+<p>Eating a pellet and eating a ghost earn different scores. Sign clipping maps both to +1. The default recipe multiplies game rewards by 0.1 to preserve the difference and uses five-step TD targets. Pong’s immediate score changes are already −1, 0, or +1. <a class="reference external" href="https://github.com/opendilab/LightZero/blob/v0.3.0/zoo/atari/config/atari_unizero_segment_config.py">Default training configuration</a></p>
+</section>
+</section>
+<section id="efficiency-options">
+<h2>Efficiency Options<a class="headerlink" href="#efficiency-options" title="Permalink to this heading"></a></h2>
+<ul class="simple">
+<li><p><strong>Retain learner activations</strong> with <code class="docutils literal notranslate"><span class="pre">--retain-context-activations</span></code>. The learner saves intermediate activations from the history window for its backward pass. This trades GPU memory for shorter updates. <a class="reference external" href="https://github.com/opendilab/LightZero/blob/v0.3.0/lzero/model/unizero_world_models/reanalysis_context.py">Activation retention implementation</a></p></li>
+<li><p><strong>Sibling prefetch</strong> uses <code class="docutils literal notranslate"><span class="pre">--mcts-sibling-batch-size</span></code>. After selecting an edge, the model also predicts candidate edges with the same parent. Search reuses a prediction when it selects that edge.</p></li>
+<li><p><strong>Batched leaf selection in a shared tree</strong> uses <code class="docutils literal notranslate"><span class="pre">--mcts-leaf-batch-size</span></code>. Each round selects distinct leaves, batches their inference, and backs up each leaf. Both search options use 25 visits for collection and 50 for evaluation. <a class="reference internal" href="unizero_pong_parallel_search.html"><span class="doc">Search diagram and implementation</span></a></p></li>
+</ul>
+</section>
+<section id="results">
+<h2>Results<a class="headerlink" href="#results" title="Permalink to this heading"></a></h2>
+<section id="aligning-transition-history">
+<h3>Aligning transition history<a class="headerlink" href="#aligning-transition-history" title="Permalink to this heading"></a></h3>
+<p>Both runs use the same revision, restore collector history, use replay history for policy and value, and include history in TD bootstrap targets. The comparison varies <code class="docutils literal notranslate"><span class="pre">learner_transition_context</span></code>, which controls whether reward and successor predictions use aligned history. The table averages ten shared evaluation points from 1.6–2.5M decisions with training seed 0. Each point evaluates raw scores over six full games.</p>
+<table class="docutils">
+<thead>
+<tr><th scope="col">Transition head input</th><th scope="col">1.6–2.5M mean</th></tr>
+</thead>
+<tbody>
+<tr><td>History within the replay fragment</td><td>2,740.67</td></tr>
+<tr><td>History aligned with search</td><td>3,273.33</td></tr>
+</tbody>
+</table></section>
+<section id="learner-and-search-timings">
+<h3>Learner and search timings<a class="headerlink" href="#learner-and-search-timings" title="Permalink to this heading"></a></h3>
+<p>In a paired test on fixed replay batches, retaining activations reduced median update time on the third batch of 256 samples from <strong>1.45 s</strong> to <strong>1.04 s</strong> and increased peak tensor memory from <strong>8.6 GiB</strong> to <strong>18.5 GiB</strong>. The online and target models, optimizer, and CUDA random number generator states were byte-identical after three paired updates.</p>
+<ul class="simple">
+<li><p><strong>Sibling prefetch, width 3.</strong> With fixed MsPacman weights and policy-selected actions, search at 50 visits per decision was <strong>4.02×</strong> faster. All six game scores and action hashes matched serial search.</p></li>
+<li><p><strong>Batched leaf selection, width 4.</strong> With the same weights and action trajectory across search modes, MsPacman search was <strong>5.44×</strong> faster at 25 visits and <strong>7.46×</strong> faster at 50 visits. At 50 visits, 186 of 192 top actions matched serial search.</p></li>
+</ul>
+<p>To compare search timings, use the same checkpoint, device, action trajectory, and visit budget in each mode. Compare game scores on held-out seeds with actions chosen by the policy. <a class="reference internal" href="unizero_pong_parallel_search.html"><span class="doc">Timing and held-out evaluation commands</span></a></p>
+</section>
+</section>
+<section id="quick-start">
+<h2>Quick Start<a class="headerlink" href="#quick-start" title="Permalink to this heading"></a></h2>
+<p>The default recipe uses single-frame 64×64 RGB observations, a 20-token context window, TD5, an unroll length of 10, batches of 256, a 500k replay buffer, and a replay ratio of 0.1. Collection uses episodic lives. Uniform reward and value smoothing is 0.1, and policy smoothing is 0.05. MsPacman, Qbert, and Breakout have a 10M-decision budget and evaluate the raw score over six games about every 100k steps. <a class="reference external" href="https://github.com/opendilab/LightZero/blob/v0.3.0/zoo/atari/config/atari_unizero_segment_config.py">Training configuration</a></p>
+<section id="start-training">
+<h3>Start training<a class="headerlink" href="#start-training" title="Permalink to this heading"></a></h3>
+<p>Build the extensions at the repository root, then run the default serial configuration or the batched-leaf example. For sibling prefetch, use <code class="docutils literal notranslate"><span class="pre">--mcts-sibling-batch-size</span> <span class="pre">3</span></code> and enable one search batching mode per run. The example also works with <code class="docutils literal notranslate"><span class="pre">ALE/Qbert-v5</span></code> or <code class="docutils literal notranslate"><span class="pre">ALE/Breakout-v5</span></code>.</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>setup.py<span class="w"> </span>build_ext<span class="w"> </span>--inplace
+python<span class="w"> </span>-m<span class="w"> </span>zoo.atari.config.atari_unizero_segment_config<span class="w"> </span>--env<span class="w"> </span>ALE/MsPacman-v5<span class="w"> </span>--seed<span class="w"> </span><span class="m">0</span>
+
+python<span class="w"> </span>-m<span class="w"> </span>zoo.atari.config.atari_unizero_segment_config<span class="w"> </span>--env<span class="w"> </span>ALE/MsPacman-v5<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--seed<span class="w"> </span><span class="m">0</span><span class="w"> </span>--retain-context-activations<span class="w"> </span>--mcts-leaf-batch-size<span class="w"> </span><span class="m">4</span><span class="w"> </span>--run-name<span class="w"> </span>mspacman-leaf-batch4
+</pre></div>
+</div>
+</section>
+<section id="resume-training-and-evaluate-on-held-out-seeds">
+<h3>Resume training and evaluate on held-out seeds<a class="headerlink" href="#resume-training-and-evaluate-on-held-out-seeds" title="Permalink to this heading"></a></h3>
+<p>Set <code class="docutils literal notranslate"><span class="pre">CHECKPOINT</span></code> to the learner checkpoint and reuse the original training options. <code class="docutils literal notranslate"><span class="pre">--max-env-step</span></code> sets the cumulative budget. After recovering the online model, target model, optimizer, and counters, training collects at least 10,000 new sampleable transitions before updating.</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>-m<span class="w"> </span>zoo.atari.config.atari_unizero_segment_config<span class="w"> </span>--env<span class="w"> </span>ALE/MsPacman-v5<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--seed<span class="w"> </span><span class="m">0</span><span class="w"> </span>--retain-context-activations<span class="w"> </span>--mcts-leaf-batch-size<span class="w"> </span><span class="m">4</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--resume-from<span class="w"> </span><span class="s2">"</span><span class="nv">$CHECKPOINT</span><span class="s2">"</span><span class="w"> </span>--max-env-step<span class="w"> </span><span class="m">10000000</span><span class="w"> </span>--run-name<span class="w"> </span>mspacman-leaf-batch4-resume
+</pre></div>
+</div>
+<p>Use the run’s <code class="docutils literal notranslate"><span class="pre">total_config.py</span></code> and checkpoint for held-out evaluation. Pass <code class="docutils literal notranslate"><span class="pre">--leaf-width</span> <span class="pre">4</span></code> to match the search width in the example. The default configuration evaluates six games per run. For 30 games, use starting seeds 12260001, 12260007, 12260013, 12260019, and 12260025. <a class="reference internal" href="unizero_pong_parallel_search.html"><span class="doc">Evaluation commands</span></a></p>
+</section>
+</section>
+</section>
+
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="unizero_ppo.html" class="btn btn-neutral float-left" title="UniZero + PPO" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="unizero_pong_parallel_search.html" class="btn btn-neutral float-right" title="Parallel Tree Search in UniZero with Atari Pong" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2023, OpenDILab Contributors.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>
