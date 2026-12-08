@@ -323,8 +323,11 @@ class MuZeroPolicy(Policy):
             )
         self.value_support = DiscreteSupport(*self._cfg.model.value_support_range, self._cfg.device)
         self.reward_support = DiscreteSupport(*self._cfg.model.reward_support_range, self._cfg.device)
-        assert self.value_support.size == self._learn_model.value_support_size          # if these assertions fails, somebody introduced...
-        assert self.reward_support.size == self._learn_model.reward_support_size        # ...incoherence between policy and model
+        categorical = self._cfg.model.categorical_distribution
+        value_size = self.value_support.size if categorical else 1
+        reward_size = self.reward_support.size if categorical else 1
+        if (value_size, reward_size) != (self._learn_model.value_support_size, self._learn_model.reward_support_size):
+            raise ValueError('MuZero reward and value heads must match the configured prediction type and supports.')
         self.value_inverse_scalar_transform_handle = InverseScalarTransform(self.value_support, self._cfg.model.categorical_distribution)
         self.reward_inverse_scalar_transform_handle = InverseScalarTransform(self.reward_support, self._cfg.model.categorical_distribution)
         
@@ -366,6 +369,10 @@ class MuZeroPolicy(Policy):
         if self._cfg.use_wandb:
             # TODO: add the model to wandb
             wandb.watch(self._learn_model.representation_network, log="all")
+
+    @staticmethod
+    def _scalar_prediction_loss(prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        return (prediction.squeeze(-1) - target).square()
 
     def _forward_learn(self, data: Tuple[torch.Tensor]) -> Dict[str, Union[float, int]]:
         """
@@ -416,10 +423,14 @@ class MuZeroPolicy(Policy):
         transformed_target_reward = scalar_transform(target_reward)
         transformed_target_value = scalar_transform(target_value)
 
-        # transform a scalar to its categorical_distribution. After this transformation, each scalar is
-        # represented as the linear combination of its two adjacent supports.
-        target_reward_categorical = phi_transform(self.reward_support, transformed_target_reward)
-        target_value_categorical = phi_transform(self.value_support, transformed_target_value)
+        if self._cfg.model.categorical_distribution:
+            reward_targets = phi_transform(self.reward_support, transformed_target_reward)
+            value_targets = phi_transform(self.value_support, transformed_target_value)
+            prediction_loss = cross_entropy_loss
+        else:
+            reward_targets = transformed_target_reward
+            value_targets = transformed_target_value
+            prediction_loss = self._scalar_prediction_loss
 
         # ==============================================================
         # the core initial_inference in MuZero policy.
@@ -465,7 +476,7 @@ class MuZeroPolicy(Policy):
                 target_policy * (1.0 - policy_label_smoothing) + policy_label_smoothing / action_dim
             )
         policy_loss = cross_entropy_loss(policy_logits, target_policy[:, 0])
-        value_loss = cross_entropy_loss(value, target_value_categorical[:, 0])
+        value_loss = prediction_loss(value, value_targets[:, 0])
 
         prob = torch.softmax(policy_logits, dim=-1)
         entropy = -(prob * prob.log()).sum(-1)
@@ -556,8 +567,8 @@ class MuZeroPolicy(Policy):
                 # Set target_policy_entropy to log(|A|) if all rows are masked
                 target_policy_entropy += torch.log(torch.tensor(target_normalized_visit_count.shape[-1]))
 
-            value_loss += cross_entropy_loss(value, target_value_categorical[:, step_k + 1])
-            reward_loss += cross_entropy_loss(reward, target_reward_categorical[:, step_k])
+            value_loss += prediction_loss(value, value_targets[:, step_k + 1])
+            reward_loss += prediction_loss(reward, reward_targets[:, step_k])
 
             if self._cfg.monitor_extra_statistics:
                 original_rewards = self.reward_inverse_scalar_transform_handle(reward)
