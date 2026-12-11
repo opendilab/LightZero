@@ -109,16 +109,18 @@ python -m zoo.board_games.chinese_chess.entry.evaluate_bot muzero /path/to/check
 
 ### Training from scratch
 
-Training uses seed 0. The updated configuration enables prioritized replay. Each checkpoint plays Red against the easy bot with a 500-ply limit and 50 simulations per move. UniZero uses a leaf batch size of four. Evaluation plays 24 games on each of the held-out seeds 63100–63103. Training steps count agent decisions.
+Training uses seed 0. The updated and curriculum configurations enable prioritized replay. Curriculum runs train against the random bot for about 100k steps, then restore their own online checkpoint and train against the easy bot through 500k steps in total. Each checkpoint plays Red against the easy bot with a 500-ply limit and 50 simulations per move. UniZero uses a leaf batch size of four. Evaluation plays 24 games on each of the held-out seeds 63100–63103. Training steps count agent decisions.
 
 | Algorithm | Configuration | Training steps | W / D / L |
 | --- | --- | ---: | ---: |
 | MuZero | Reference `4fe496a2` | 500,008 | 0 / 0 / 96 |
 | MuZero | Updated `e3f9e176` | 253,470 | 0 / 1 / 95 |
 | MuZero | Updated `e3f9e176` | 500,024 | 0 / 0 / 96 |
+| MuZero | Random-bot curriculum `4c82c43f` | 500,227 | 0 / 2 / 94 |
 | UniZero | Reference `4fe496a2` | 500,017 | 0 / 0 / 96 |
 | UniZero | Updated `e3f9e176` | 256,585 | 0 / 2 / 94 |
 | UniZero | Updated `e3f9e176` | 500,191 | 0 / 0 / 96 |
+| UniZero | Random-bot curriculum `4c82c43f` | 500,041 | 0 / 1 / 95 |
 
 ### Teacher-game warm start
 
