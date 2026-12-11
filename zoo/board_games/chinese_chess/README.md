@@ -107,9 +107,19 @@ python -m zoo.board_games.chinese_chess.entry.evaluate_bot muzero /path/to/check
 
 ## Initial results
 
-These held-out games use Red against the easy bot. Training steps count agent decisions. Scores show wins, draws, and losses.
+### Training from scratch
 
-| Algorithm and initialization | Training steps | Evaluation simulations | Seeds × games | W / D / L |
-| --- | ---: | ---: | ---: | ---: |
-| MuZero from scratch | about 500k | 50 | 4 × 24 | 0 / 0 / 96 |
-| UniZero with a teacher-game warm start | about 300k | 12 | 2 × 12 | 14 / 0 / 10 |
+Training uses seed 0. The updated configuration enables prioritized replay. Each checkpoint plays Red against the easy bot with a 500-ply limit and 50 simulations per move. UniZero uses a leaf batch size of four. Evaluation plays 24 games on each of the held-out seeds 63100–63103. Training steps count agent decisions.
+
+| Algorithm | Configuration | Training steps | W / D / L |
+| --- | --- | ---: | ---: |
+| MuZero | Reference `4fe496a2` | 500,008 | 0 / 0 / 96 |
+| MuZero | Updated `e3f9e176` | 253,470 | 0 / 1 / 95 |
+| MuZero | Updated `e3f9e176` | 500,024 | 0 / 0 / 96 |
+| UniZero | Reference `4fe496a2` | 500,017 | 0 / 0 / 96 |
+| UniZero | Updated `e3f9e176` | 256,585 | 0 / 2 / 94 |
+| UniZero | Updated `e3f9e176` | 500,191 | 0 / 0 / 96 |
+
+### Teacher-game warm start
+
+UniZero trained for about 300k online decisions after initialization from teacher games. It scored **14 wins, 0 draws, and 10 losses** as Red against the easy bot. The evaluation used 12 simulations per move and 12 games on each of the held-out seeds 7102 and 7103.
