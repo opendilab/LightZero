@@ -7,6 +7,7 @@ from lzero.mcts.buffer.game_buffer_efficientzero import EfficientZeroGameBuffer
 from lzero.mcts.buffer.game_buffer_muzero import MuZeroGameBuffer
 from lzero.mcts.buffer.game_buffer_sampled_efficientzero import SampledEfficientZeroGameBuffer
 from lzero.mcts.buffer.game_buffer_sampled_muzero import SampledMuZeroGameBuffer
+from lzero.mcts.buffer.game_buffer_unizero import UniZeroGameBuffer
 
 config = EasyDict(
     dict(
@@ -144,6 +145,26 @@ def test_non_sampled_varied_action_policy_maps_to_action_ids():
     assert target_policies.shape == (1, 1, 100)
     np.testing.assert_allclose(target_policies[0, 0, [7, 42, 99]], [0.2, 0.3, 0.5])
     assert target_policies[0, 0].sum() == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize('buffer_cls', [MuZeroGameBuffer, UniZeroGameBuffer])
+def test_varied_action_policy_keeps_legacy_masks_and_terminal_padding(buffer_cls):
+    cfg = _make_varied_action_config()
+    cfg.num_unroll_steps = 2
+    buffer = buffer_cls(cfg)
+    context = _make_sparse_policy_context()
+    # The last stored visit distribution has no mask. Old replay treats it as fully legal.
+    full_distribution = np.full(100, 0.01)
+    context[2] = [2]
+    context[1][0].append(full_distribution)
+    context[4] = [[-1, -1]]
+
+    targets = buffer._compute_target_policy_non_reanalyzed(context, policy_shape=100)
+
+    expected = np.zeros((1, 3, 100))
+    expected[0, 0, [7, 42, 99]] = [0.2, 0.3, 0.5]
+    expected[0, 1] = full_distribution
+    np.testing.assert_array_equal(targets, expected)
 
 
 @pytest.mark.unittest

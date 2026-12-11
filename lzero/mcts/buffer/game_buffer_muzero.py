@@ -76,7 +76,7 @@ class MuZeroGameBuffer(GameBuffer):
         self.reward_support = DiscreteSupport(*self._cfg.model.reward_support_range)
 
     def _assign_target_policy_for_legal_actions(
-            self, policy_tmp: List[float], policy: List[float], legal_actions: List[int]
+            self, policy_tmp: Union[List[float], np.ndarray], policy: List[float], legal_actions: List[int]
     ) -> None:
         """
         Assign visit-count policy values into the target policy vector.
@@ -772,7 +772,22 @@ class MuZeroGameBuffer(GameBuffer):
 
         pos_in_game_segment_list, child_visits, game_segment_lens, action_mask_segment, to_play_segment = policy_non_re_context
         game_segment_batch_size = len(pos_in_game_segment_list)
-        transition_batch_size = game_segment_batch_size * (self._cfg.num_unroll_steps + 1)
+        unroll_states = self._cfg.num_unroll_steps + 1
+        transition_batch_size = game_segment_batch_size * unroll_states
+
+        if (game_segment_batch_size and self._cfg.action_type == 'varied_action_space'
+                and self._cfg.model.continuous_action_space is not True):
+            targets = np.zeros((game_segment_batch_size, unroll_states, policy_shape), dtype=np.float64)
+            for sample, (start, length, visits, masks) in enumerate(zip(
+                pos_in_game_segment_list, game_segment_lens, child_visits, action_mask_segment,
+            )):
+                for offset, index in enumerate(range(start, min(start + unroll_states, length))):
+                    if index < len(masks):
+                        legal_actions = np.flatnonzero(masks[index]).tolist()
+                    else:
+                        legal_actions = list(range(self._cfg.model.action_space_size))
+                    self._assign_target_policy_for_legal_actions(targets[sample, offset], visits[index], legal_actions)
+            return targets
 
         to_play, action_mask = self._preprocess_to_play_and_action_mask(
             game_segment_batch_size, to_play_segment, action_mask_segment, pos_in_game_segment_list
