@@ -6,7 +6,7 @@ from easydict import EasyDict
 
 from lzero.policy.utils import negative_cosine_similarity, to_torch_float_tensor, visualize_avg_softmax, \
     calculate_topk_accuracy, plot_topk_accuracy, compare_argmax, plot_argmax_distribution, \
-    prepare_obs_stack_for_unizero
+    prepare_obs_stack_for_unizero, select_action
 
 
 # We use the pytest.mark.unittest decorator to mark this class for unit testing.
@@ -112,6 +112,21 @@ class TestVisualizationFunctions:
 # We use the pytest.mark.unittest decorator to mark this class for unit testing.
 @pytest.mark.unittest
 class TestUtils():
+
+    def test_select_action_with_no_root_visits(self, monkeypatch):
+        def sample(count, p):
+            assert count == 4
+            np.testing.assert_allclose(p, [0.25] * count)
+            return 3
+
+        monkeypatch.setattr(np.random, 'choice', sample)
+        assert select_action([0, 0, 0, 0], deterministic=False) == (3, 2.0)
+        assert select_action([0, 0, 0, 0], deterministic=True) == (0, 2.0)
+
+    def test_select_action_preserves_small_temperature_order(self):
+        action, entropy = select_action([1, 256, 128], temperature=0.001, deterministic=False)
+        assert action == 1
+        assert entropy == pytest.approx(0)
 
     def test_prepare_obs_stack_preserves_channel_and_spatial_layout(self):
         cfg = EasyDict(model=EasyDict(

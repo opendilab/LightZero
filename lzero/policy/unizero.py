@@ -1121,6 +1121,8 @@ class UniZeroPolicy(MuZeroPolicy):
         self._reward_label_smoothing_eps = scalar_smoothing_eps(self._cfg, 'reward')
         self._value_label_smoothing_eps = scalar_smoothing_eps(self._cfg, 'value')
         self._scalar_label_smoothing_mode = self._cfg.get('scalar_label_smoothing_mode', 'uniform')
+        if self._cfg.use_priority:
+            self._model.world_model.config.use_priority = True
         if self._cfg.optim_type == 'SGD':
             # Configure SGD optimizer
             self._optimizer_world_model = torch.optim.SGD(
@@ -1881,6 +1883,8 @@ class UniZeroPolicy(MuZeroPolicy):
             current_memory_allocated_gb = 0.
             max_memory_allocated_gb = 0.
 
+        collect_temperature = getattr(self, '_collect_mcts_temperature', 0.0)
+        collect_epsilon = getattr(self, '_collect_epsilon', 0.0)
         return_log_dict = {
             'analysis/first_step_loss_value': first_step_losses['loss_value'].item(),
             'analysis/first_step_loss_policy': first_step_losses['loss_policy'].item(),
@@ -1899,8 +1903,8 @@ class UniZeroPolicy(MuZeroPolicy):
 
             'Current_GPU': current_memory_allocated_gb,
             'Max_GPU': max_memory_allocated_gb,
-            'collect_mcts_temperature': self._collect_mcts_temperature,
-            'collect_epsilon': self._collect_epsilon,
+            'collect_mcts_temperature': collect_temperature,
+            'collect_epsilon': collect_epsilon,
             'cur_lr_world_model': self._optimizer_world_model.param_groups[0]['lr'],
             'weighted_total_loss': weighted_total_loss.item(),
             'obs_loss': obs_loss.item(),
@@ -2002,8 +2006,8 @@ class UniZeroPolicy(MuZeroPolicy):
             ),
             'memory/current_gpu_gb': current_memory_allocated_gb,
             'memory/max_gpu_gb': max_memory_allocated_gb,
-            'collect/epsilon': self._collect_epsilon,
-            'collect/mcts_temperature': self._collect_mcts_temperature,
+            'collect/epsilon': collect_epsilon,
+            'collect/mcts_temperature': collect_temperature,
             'schedule/policy_label_eps': current_policy_label_eps,
             'schedule/reward_label_eps': self._reward_label_smoothing_eps,
             'schedule/value_label_eps': self._value_label_smoothing_eps,
@@ -2143,7 +2147,9 @@ class UniZeroPolicy(MuZeroPolicy):
             self._collect_history = [deque(maxlen=length) for _ in range(self.collector_env_num)]
             self._collect_history_dirty = set()
         if self._cfg.model.model_type == 'conv':
-            self.last_batch_obs_collect = torch.zeros([self.collector_env_num, self._cfg.model.observation_shape[0], 64, 64]).to(self._cfg.device)
+            self.last_batch_obs_collect = torch.zeros(
+                (self.collector_env_num, *self._cfg.model.observation_shape), device=self._cfg.device
+            )
             self.last_batch_action_collect = [-1 for i in range(self.collector_env_num)]
         elif self._cfg.model.model_type == 'mlp':
             self.last_batch_obs_collect = torch.full(
@@ -2386,7 +2392,9 @@ class UniZeroPolicy(MuZeroPolicy):
         )
 
         if self._cfg.model.model_type == 'conv':
-            self.last_batch_obs_eval = torch.zeros([self.evaluator_env_num, self._cfg.model.observation_shape[0], 64, 64]).to(self._cfg.device)
+            self.last_batch_obs_eval = torch.zeros(
+                (self.evaluator_env_num, *self._cfg.model.observation_shape), device=self._cfg.device
+            )
             self.last_batch_action_eval = [-1 for i in range(self.evaluator_env_num)]
         elif self._cfg.model.model_type == 'mlp':
             self.last_batch_obs_eval = torch.full(

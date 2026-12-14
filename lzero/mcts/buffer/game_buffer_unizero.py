@@ -254,7 +254,7 @@ class UniZeroGameBuffer(MuZeroGameBuffer):
         if not getattr(self._cfg, 'bootstrap_value_context', False):
             return context
 
-        td_steps_list = context[6]
+        value_mask, td_steps_list = context[1], context[6]
         roots_per_sequence = self._cfg.num_unroll_steps + 1
         world_model_cfg = getattr(self._cfg.model, 'world_model_cfg', None)
         context_length = int(getattr(world_model_cfg, 'context_length', 2))
@@ -264,12 +264,14 @@ class UniZeroGameBuffer(MuZeroGameBuffer):
         for sequence_index, (game_segment, state_index) in enumerate(zip(
                 game_segment_list, pos_in_game_segment_list
         )):
-            td_steps = int(td_steps_list[sequence_index * roots_per_sequence])
-            bootstrap_start = int(state_index) + td_steps
-            history_observations, history_actions = self._get_segment_context_history(
-                game_segment,
-                bootstrap_start, max_history_transitions
-            )
+            first_root = sequence_index * roots_per_sequence
+            if any(value_mask[first_root:first_root + roots_per_sequence]):
+                bootstrap_start = int(state_index) + int(td_steps_list[first_root])
+                history_observations, history_actions = self._get_segment_context_history(
+                    game_segment, bootstrap_start, max_history_transitions,
+                )
+            else:
+                history_observations, history_actions = [], []
             history_observation_segment.append(history_observations)
             history_action_segment.append(history_actions)
 
@@ -973,15 +975,17 @@ class UniZeroGameBuffer(MuZeroGameBuffer):
             history_action_segment = [[] for _ in pos_in_game_segment_list]
         # transition_batch_size = game_segment_batch_size * (num_unroll_steps+1)
         transition_batch_size = len(value_obs_list)
+        valid_values = np.asarray(value_mask, dtype=bool)
 
         batch_target_values, batch_rewards = [], []
         with torch.no_grad():
-            value_obs_list = prepare_observation(value_obs_list, self._cfg.model.model_type)
-            batch_obs = torch.from_numpy(value_obs_list).to(self._cfg.device)
-
-            if self._cfg.use_root_value:
-                value_numpy = np.array(root_values)
+            if not valid_values.any():
+                value_numpy = np.zeros(transition_batch_size)
+            elif self._cfg.use_root_value:
+                value_numpy = np.asarray(root_values).reshape(-1)
             else:
+                value_obs = prepare_observation(value_obs_list, self._cfg.model.model_type)
+                batch_obs = torch.from_numpy(value_obs).to(self._cfg.device)
                 use_contextual_bootstrap = getattr(
                     self._cfg, 'bootstrap_value_context', False
                 )
@@ -1035,6 +1039,13 @@ class UniZeroGameBuffer(MuZeroGameBuffer):
                 else:
                     value_numpy = legacy_value_numpy
 
+            value_numpy = np.where(valid_values, value_numpy.reshape(-1), 0.)
+            targets = self._compute_undiscounted_board_game_targets(
+                rewards_list, pos_in_game_segment_list, td_steps_list, value_numpy, to_play_segment,
+            )
+            if targets is not None:
+                return targets
+
             # get last state value
             if self._cfg.env_type == 'board_games' and to_play_segment[0][0] in [1, 2]:
                 # TODO(pu): for board_games, very important, to check
@@ -1051,7 +1062,6 @@ class UniZeroGameBuffer(MuZeroGameBuffer):
                         np.array([self._cfg.discount_factor for _ in range(transition_batch_size)]) ** td_steps_list
                 )
 
-            value_numpy= value_numpy * np.array(value_mask)
             value_list = value_numpy.tolist()
             
             horizon_id, value_index = 0, 0

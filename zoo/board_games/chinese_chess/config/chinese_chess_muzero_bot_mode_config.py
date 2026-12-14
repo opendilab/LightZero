@@ -1,4 +1,4 @@
-"""MuZero CTree preset for learning against the random Xiangqi bot."""
+"""MuZero CTree preset for learning against the easy Xiangqi bot."""
 
 from easydict import EasyDict
 
@@ -12,12 +12,12 @@ max_env_step = int(2e6)
 
 chinese_chess_muzero_config = dict(
     exp_name=(
-        f'data_muzero/chinese_chess_muzero_random-bot_ctree_ns{num_simulations}'
+        f'data/chinese_chess/muzero_easy_ns{num_simulations}'
         f'_upc{update_per_collect}_seed0'
     ),
     env=dict(
         battle_mode='play_with_bot_mode',
-        bot_action_type='random',
+        bot_difficulty='easy',
         channel_last=False,
         collector_env_num=collector_env_num,
         evaluator_env_num=evaluator_env_num,
@@ -37,10 +37,9 @@ chinese_chess_muzero_config = dict(
             reward_head_hidden_channels=[128],
             value_head_hidden_channels=[128],
             policy_head_hidden_channels=[256],
-            # Xiangqi returns are exactly {-1, 0, +1}; do not allocate an
-            # unused +2 support bin, which weakens the value/reward targets.
-            reward_support_range=(-1.0, 1.0, 1.0),
-            value_support_range=(-1.0, 1.0, 1.0),
+            # torch.arange excludes the upper bound.
+            reward_support_range=(-1.0, 2.0, 1.0),
+            value_support_range=(-1.0, 2.0, 1.0),
             discrete_action_encoding_type='not_one_hot',
         ),
         cuda=True,
@@ -60,9 +59,6 @@ chinese_chess_muzero_config = dict(
         td_steps=100,
         discount_factor=1.0,
         n_episode=n_episode,
-        # Evaluations are deliberately less frequent for this long run.  The
-        # previous 200k run spent a disproportionate amount of wall time in
-        # evaluator and was stopped before a useful learning curve emerged.
         eval_freq=int(1e4),
         replay_buffer_size=int(2e5),
         collector_env_num=collector_env_num,

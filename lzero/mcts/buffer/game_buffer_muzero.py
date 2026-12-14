@@ -7,10 +7,7 @@ from ding.utils import BUFFER_REGISTRY, EasyTimer
 from lzero.mcts.tree_search.mcts_ctree import MuZeroMCTSCtree as MCTSCtree
 from lzero.mcts.tree_search.mcts_ptree import MuZeroMCTSPtree as MCTSPtree
 from lzero.mcts.utils import prepare_observation
-from lzero.policy import (
-    DiscreteSupport, InverseScalarTransform, to_detach_cpu_numpy, concat_output, concat_output_value,
-    inverse_scalar_transform,
-)
+from lzero.policy import DiscreteSupport, InverseScalarTransform, concat_output, inverse_scalar_transform, to_detach_cpu_numpy
 from .game_buffer import GameBuffer
 
 if TYPE_CHECKING:
@@ -79,7 +76,7 @@ class MuZeroGameBuffer(GameBuffer):
         self.reward_support = DiscreteSupport(*self._cfg.model.reward_support_range)
 
     def _assign_target_policy_for_legal_actions(
-            self, policy_tmp: List[float], policy: List[float], legal_actions: List[int]
+            self, policy_tmp: Union[List[float], np.ndarray], policy: List[float], legal_actions: List[int]
     ) -> None:
         """
         Assign visit-count policy values into the target policy vector.
@@ -328,15 +325,16 @@ class MuZeroGameBuffer(GameBuffer):
             # prepare the corresponding observations for bootstrapped values o_{t+k}
             # o[t+ td_steps, t + td_steps + stack frames + num_unroll_steps]
             # t=2+3 -> o[2+3, 2+3+4+5] -> o[5, 14]
-            game_obs = game_segment.get_unroll_obs(state_index + td_steps, self._cfg.num_unroll_steps)
+            truncation_length = self._td_bootstrap_state_count(game_segment)
+            bootstrap_start = state_index + td_steps
+            if bootstrap_start < truncation_length:
+                game_obs = game_segment.get_unroll_obs(bootstrap_start, self._cfg.num_unroll_steps)
 
             rewards_list.append(game_segment.reward_segment)
             
             # for board games
             action_mask_segment.append(game_segment.action_mask_segment)
             to_play_segment.append(game_segment.to_play_segment)
-
-            truncation_length = self._td_bootstrap_state_count(game_segment)
 
             for current_index in range(state_index, state_index + self._cfg.num_unroll_steps + 1):
                 # get the <num_unroll_steps+1>  bootstrapped target obs
@@ -472,6 +470,35 @@ class MuZeroGameBuffer(GameBuffer):
             return inverse_scalar_transform(value, self.value_support)
         return InverseScalarTransform(self.value_support, categorical_distribution=False)(value)
 
+    def _compute_undiscounted_board_game_targets(
+            self, rewards_list, positions, td_steps_list, bootstrap_values, to_play_segment
+    ):
+        """Reuse reward sums across unroll states in single-player bot mode."""
+        if self._cfg.env_type != 'board_games' or self._cfg.discount_factor != 1:
+            return None
+        if any(not np.all(np.asarray(turns) == -1) for turns in to_play_segment):
+            return None
+        rewards = [np.asarray(row) for row in rewards_list]
+        if any(row.ndim != 1 for row in rewards):
+            return None
+
+        offsets = np.arange(self._cfg.num_unroll_steps + 1)
+        starts = np.asarray(positions)[:, None] + offsets
+        horizons = np.asarray(td_steps_list).reshape(starts.shape)
+        target_rewards = np.zeros(starts.shape, dtype=np.float64)
+        target_values = np.asarray(bootstrap_values, dtype=np.float64).reshape(starts.shape).copy()
+        for index, row in enumerate(rewards):
+            reward_count = len(row)
+            prefix = np.empty(reward_count + 1, dtype=np.float64)
+            prefix[0] = 0
+            np.cumsum(row, dtype=np.float64, out=prefix[1:])
+            begin = np.minimum(starts[index], reward_count)
+            end = np.minimum(starts[index] + horizons[index], reward_count)
+            target_values[index] += prefix[end] - prefix[begin]
+            valid = begin < reward_count
+            target_rewards[index, valid] = row[begin[valid]]
+        return target_rewards, target_values
+
     def _compute_target_reward_value(self, reward_value_context: List[Any], model: Any) -> Tuple[Any, Any]:
         """
         Overview:
@@ -490,39 +517,32 @@ class MuZeroGameBuffer(GameBuffer):
 
         batch_target_values, batch_rewards = [], []
         with torch.no_grad():
-            value_obs_list = prepare_observation(value_obs_list, self._cfg.model.model_type)
-
-            # split a full batch into slices of mini_infer_size: to save the GPU memory for more GPU actors
-            slices = int(np.ceil(transition_batch_size / self._cfg.mini_infer_size))
-            network_output = []
-            for i in range(slices):
-                beg_index = self._cfg.mini_infer_size * i
-                end_index = self._cfg.mini_infer_size * (i + 1)
-                m_obs = torch.from_numpy(value_obs_list[beg_index:end_index]).to(self._cfg.device)
-                # calculate the target value
-                if self.task_id is not None:
-                    m_output = model.initial_inference(m_obs, task_id=self.task_id)
-                else:
-                    m_output = model.initial_inference(m_obs)
-                
-
-                # if not in training, obtain the scalars of the value/reward
-                [m_output.latent_state, m_output.value, m_output.policy_logits] = to_detach_cpu_numpy(
-                    [
-                        m_output.latent_state,
-                        self._decode_value_prediction(m_output.value),
-                        m_output.policy_logits
-                    ]
-                )
-
-                network_output.append(m_output)
-
-            # concat the output slices after model inference
             if self._cfg.use_root_value:
-                value_list = np.array(root_values) # TODO
+                value_list = np.where(value_mask, np.asarray(root_values).reshape(-1), 0.0)
             else:
-                # use the predicted values
-                value_list = concat_output_value(network_output)
+                # Terminal and padded rows have no bootstrap value. Run target
+                # inference only on the valid observations and restore their order.
+                value_list = np.zeros(transition_batch_size)
+                valid_indices = np.flatnonzero(value_mask)
+                mini_batch = self._cfg.mini_infer_size
+                for start in range(0, len(valid_indices), mini_batch):
+                    indices = valid_indices[start:start + mini_batch]
+                    observations = prepare_observation(
+                        [value_obs_list[index] for index in indices], self._cfg.model.model_type,
+                    )
+                    tensor = torch.from_numpy(observations).to(self._cfg.device)
+                    kwargs = {} if self.task_id is None else {'task_id': self.task_id}
+                    output = model.initial_inference(tensor, **kwargs)
+                    values = self._decode_value_prediction(output.value)
+                    value_list[indices] = values.cpu().numpy().reshape(-1)
+            if not np.isfinite(value_list).all():
+                raise FloatingPointError('MuZero target network returned a non-finite bootstrap value')
+
+            targets = self._compute_undiscounted_board_game_targets(
+                rewards_list, pos_in_game_segment_list, td_steps_list, value_list, to_play_segment,
+            )
+            if targets is not None:
+                return targets
 
             # get last state value
             if self._cfg.env_type == 'board_games' and to_play_segment[0][0] in [1, 2]:
@@ -538,9 +558,6 @@ class MuZeroGameBuffer(GameBuffer):
                 value_list = value_list.reshape(-1) * (
                     np.array([self._cfg.discount_factor for _ in range(transition_batch_size)]) ** td_steps_list
                 )
-            # if len(value_mask)>sum(value_mask):
-            #     print('have value mask')
-            value_list = value_list * np.array(value_mask)
             value_list = value_list.tolist()
             value_index = 0
 
@@ -760,7 +777,22 @@ class MuZeroGameBuffer(GameBuffer):
 
         pos_in_game_segment_list, child_visits, game_segment_lens, action_mask_segment, to_play_segment = policy_non_re_context
         game_segment_batch_size = len(pos_in_game_segment_list)
-        transition_batch_size = game_segment_batch_size * (self._cfg.num_unroll_steps + 1)
+        unroll_states = self._cfg.num_unroll_steps + 1
+        transition_batch_size = game_segment_batch_size * unroll_states
+
+        if (game_segment_batch_size and self._cfg.action_type == 'varied_action_space'
+                and self._cfg.model.continuous_action_space is not True):
+            targets = np.zeros((game_segment_batch_size, unroll_states, policy_shape), dtype=np.float64)
+            for sample, (start, length, visits, masks) in enumerate(zip(
+                pos_in_game_segment_list, game_segment_lens, child_visits, action_mask_segment,
+            )):
+                for offset, index in enumerate(range(start, min(start + unroll_states, length))):
+                    if index < len(masks):
+                        legal_actions = np.flatnonzero(masks[index]).tolist()
+                    else:
+                        legal_actions = list(range(self._cfg.model.action_space_size))
+                    self._assign_target_policy_for_legal_actions(targets[sample, offset], visits[index], legal_actions)
+            return targets
 
         to_play, action_mask = self._preprocess_to_play_and_action_mask(
             game_segment_batch_size, to_play_segment, action_mask_segment, pos_in_game_segment_list

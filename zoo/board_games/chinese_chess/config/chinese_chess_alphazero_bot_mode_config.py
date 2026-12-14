@@ -1,4 +1,4 @@
-"""AlphaZero CTree preset for learning against the random Xiangqi bot."""
+"""AlphaZero CTree preset for learning against the easy Xiangqi bot."""
 
 from easydict import EasyDict
 
@@ -13,12 +13,12 @@ mcts_ctree = True
 
 chinese_chess_alphazero_config = dict(
     exp_name=(
-        f'data_az_ctree/chinese_chess_alphazero_random-bot_ns{num_simulations}'
+        f'data_az_ctree/chinese_chess_alphazero_easy_ns{num_simulations}'
         f'_upc{update_per_collect}_seed0'
     ),
     env=dict(
         battle_mode='play_with_bot_mode',
-        bot_action_type='random',
+        bot_difficulty='easy',
         channel_last=False,
         collector_env_num=collector_env_num,
         evaluator_env_num=evaluator_env_num,

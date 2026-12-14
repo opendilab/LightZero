@@ -19,7 +19,10 @@ from lzero.worker import MuZeroEvaluator as Evaluator
 from lzero.worker import MuZeroSegmentCollector as Collector
 from torch.utils.tensorboard import SummaryWriter
 
-from .utils import calculate_update_per_collect, log_buffer_memory_usage, random_collect
+from .utils import (
+    _required_replay_transitions, _restore_resume_counters, calculate_update_per_collect,
+    initialize_policy_weights, log_buffer_memory_usage, random_collect,
+)
 
 timer = EasyTimer()
 
@@ -90,44 +93,6 @@ def _make_checkpoint_errors_nonfatal(learner) -> int:
                 hooks[index] = _NonfatalCheckpointHook(hook)
                 wrapped += 1
     return wrapped
-
-
-def _restore_resume_counters(learner, collector, train_iter: int, envstep: int) -> None:
-    """Restore both owners of the counters persisted in learner checkpoints.
-
-    The collector owns the value used by the serial loop and evaluator, whereas
-    ``BaseLearner`` owns the value written to checkpoints.  If only the collector is
-    restored, a best checkpoint saved during the first post-resume evaluation records
-    ``last_step=0`` and a second preemption silently resets envstep-based schedules.
-    """
-    if train_iter > 0:
-        # BaseLearner.train_iter is a read-only property backed by the CountVar `_last_iter`.
-        learner._last_iter.update(train_iter)
-    if envstep > 0:
-        collector._total_envstep_count = envstep
-        learner.collector_envstep = envstep
-
-
-def _required_replay_transitions(
-        resume_train_iter: int, batch_size: int, resume_buffer_min_transitions: int
-) -> int:
-    """Return the replay population required before learning (re)starts.
-
-    Learner checkpoints do not contain the in-memory game buffer. Updating a mature resumed model as
-    soon as a single batch is available makes the first gradients come from an extremely narrow set of
-    new trajectories. Fresh runs retain the historical one-batch threshold; resumed runs can request
-    a short policy-collection warmup.
-    """
-    if batch_size <= 0:
-        raise ValueError(f'batch_size must be positive, got {batch_size}')
-    if resume_buffer_min_transitions < 0:
-        raise ValueError(
-            f'resume_buffer_min_transitions must be non-negative, got {resume_buffer_min_transitions}'
-        )
-    one_full_batch = batch_size + 1  # Preserve the existing strict ``> batch_size`` condition.
-    if resume_train_iter <= 0:
-        return one_full_batch
-    return max(one_full_batch, resume_buffer_min_transitions)
 
 
 def _should_evaluate_at_train_iter(train_iter: int, last_evaluated_train_iter, evaluator) -> bool:
@@ -298,8 +263,11 @@ def train_unizero_segment(
     resume_train_iter, resume_envstep = 0, 0
     if model_path is not None:
         logging.info(f'Loading model from {model_path} begin...')
-        checkpoint = torch.load(model_path, map_location='cpu', weights_only=False)
-        if isinstance(checkpoint, dict) and 'model' in checkpoint:
+        weights_only = cfg.policy.get('load_weights_only', False)
+        checkpoint = torch.load(model_path, map_location='cpu', weights_only=weights_only)
+        if weights_only:
+            initialize_policy_weights(policy, checkpoint)
+        elif isinstance(checkpoint, dict) and 'model' in checkpoint:
             # Learner checkpoint: {'model', 'target_model', 'optimizer_world_model', 'last_iter',
             # 'last_step'}. UniZeroPolicy._load_state_dict_learn expects exactly this dict (it reads
             # the 'model' and 'target_model' keys itself).
@@ -308,7 +276,7 @@ def train_unizero_segment(
             policy.learn_mode.load_state_dict(checkpoint)
         else:
             # Raw model weights file.
-            policy._learn_model.load_state_dict(checkpoint)
+            initialize_policy_weights(policy, checkpoint)
         del checkpoint
         logging.info(f'Loading model from {model_path} end! '
                      f'(resume_train_iter={resume_train_iter}, resume_envstep={resume_envstep})')

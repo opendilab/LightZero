@@ -10,8 +10,10 @@ import pygame
 from ding.envs import BaseEnv, BaseEnvTimestep
 from ding.utils import ENV_REGISTRY
 from gymnasium import spaces
-from pettingzoo.classic.go import coords, go
+from pettingzoo.classic.go import coords
 from pettingzoo.utils.agent_selector import agent_selector
+
+from .rules import go, with_board_size
 
 
 def get_image(path):
@@ -31,7 +33,7 @@ class GoEnv(BaseEnv):
     def __init__(self, board_size: int = 19, komi: float = 7.5):
         # board_size: a int, representing the board size (board has a board_size x board_size shape)
         # komi: a float, representing points given to the second player.
-        self._overwrite_go_global_variables(board_size=board_size)
+        self._N = board_size
         self._komi = komi
 
         self.agents = ['black_0', 'white_0']
@@ -60,24 +62,6 @@ class GoEnv(BaseEnv):
         self._agent_selector = agent_selector(self.agents)
 
         self.board_history = np.zeros((self._N, self._N, 16), dtype=bool)
-
-    def _overwrite_go_global_variables(self, board_size: int):
-        self._N = board_size
-        go.N = self._N
-        go.ALL_COORDS = [(i, j) for i in range(self._N) for j in range(self._N)]
-        go.EMPTY_BOARD = np.zeros([self._N, self._N], dtype=np.int8)
-        go.NEIGHBORS = {
-            (x, y): list(filter(self._check_bounds, [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)]))
-            for x, y in go.ALL_COORDS
-        }
-        go.DIAGONALS = {
-            (x, y): list(filter(self._check_bounds, [(x + 1, y + 1), (x + 1, y - 1), (x - 1, y + 1), (x - 1, y - 1)]))
-            for x, y in go.ALL_COORDS
-        }
-        return
-
-    def _check_bounds(self, c):
-        return 0 <= c[0] < self._N and 0 <= c[1] < self._N
 
     def _encode_player_plane(self, agent):
         if agent == self.possible_agents[0]:
@@ -118,6 +102,7 @@ class GoEnv(BaseEnv):
     def to_play(self):
         return self.current_player_index
 
+    @with_board_size
     def reset(self):
         self.has_reset = True
         self._go = go.Position(board=None, komi=self._komi)
@@ -160,6 +145,7 @@ class GoEnv(BaseEnv):
             self.rewards[name] = result_val * result_coef
             self.infos[name] = {'legal_moves': []}
 
+    @with_board_size
     def step(self, action):
         if self.dones[self.agent_selection]:
             return self._was_done_step(action)
@@ -194,6 +180,7 @@ class GoEnv(BaseEnv):
     def legal_actions(self):
         pass
 
+    @with_board_size
     def legal_moves(self):
         if self._go.is_game_over():
             self.dones = self._convert_to_dict([True for _ in range(self.num_agents)])
@@ -233,6 +220,7 @@ class GoEnv(BaseEnv):
                 print("Wrong input, try again")
         return choice
 
+    @with_board_size
     def render(self, mode='human'):
         screen_width = 1026
         screen_height = 1026

@@ -441,6 +441,9 @@ class MuZeroEvaluator(ISerialEvaluator):
             duration = self._timer.value
             episode_return = eval_monitor.get_episode_return()
             mean_episode_return = np.mean(episode_return)
+            win_rate = None
+            if self.policy_config.get('env_type') == 'board_games':
+                win_rate = float(np.mean(np.asarray(episode_return) == 1.0))
             if mean_episode_return >= self._max_episode_return:
                 if save_ckpt_fn:
                     save_ckpt_fn('WM_ckpt_best.pth.tar')
@@ -462,6 +465,8 @@ class MuZeroEvaluator(ISerialEvaluator):
                 'eval/max_return': np.max(episode_return),
                 'eval/episode_length': envstep_count / n_episode if n_episode > 0 else 0,
             }
+            if win_rate is not None:
+                info['eval/win_rate'] = win_rate
             episode_info = eval_monitor.get_episode_info()
             if episode_info is not None:
                 info.update(episode_info)
@@ -490,8 +495,15 @@ class MuZeroEvaluator(ISerialEvaluator):
                 self._max_episode_return = mean_episode_return
 
             # Check if the stop condition is met.
-            stop_flag = mean_episode_return >= self._stop_value and train_iter > 0
-            if stop_flag:
+            stop_win_rate = self.policy_config.get('stop_win_rate')
+            reached_win_rate = win_rate is not None and stop_win_rate is not None and win_rate >= stop_win_rate
+            stop_flag = train_iter > 0 and (mean_episode_return >= self._stop_value or reached_win_rate)
+            if stop_flag and reached_win_rate:
+                self._logger.info(
+                    f'WIN_RATE_TARGET_REACHED envstep={envstep} win_rate={win_rate:.6f} '
+                    f'episodes={n_episode} threshold={stop_win_rate:.6f}'
+                )
+            elif stop_flag:
                 self._logger.info(
                     f"[LightZero serial pipeline] Current episode_return: {mean_episode_return} is greater than "
                     f"stop_value: {self._stop_value}. The agent is considered converged."

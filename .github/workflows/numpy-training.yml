@@ -7,6 +7,7 @@ on:
       - 'pyproject.toml'
       - 'lzero/**'
       - 'zoo/atari/**'
+      - 'zoo/board_games/**'
       - 'zoo/classic_control/**'
       - 'tests/test_numpy_training_compatibility.py'
       - 'tests/test_gymnasium_migration.py'
@@ -53,3 +54,9 @@ jobs:
           zoo/atari/tests/test_atari_return_metrics.py
           zoo/atari/tests/test_atari_unizero_segment_config.py
           zoo/minigrid/tests/test_minigrid_muzero_rnd.py
+      - name: Exercise the board-game environments
+        run: >-
+          python -m pytest -q
+          zoo/board_games/chinese_chess/test
+          zoo/board_games/chess/envs/test_chess_lightzero_env.py
+          zoo/board_games/go/envs/test_go_lightzero_env.py
