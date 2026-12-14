@@ -88,7 +88,7 @@ python3 -u zoo/board_games/tictactoe/config/tictactoe_muzero_bot_mode_config.py
 From the repository root, run the MuZero example against a fixed random opponent. The same entry point accepts `alphazero`.
 
 ```bash
-python -m zoo.board_games.chinese_chess.entry.train_random_bot muzero --max-env-step 10000 --cpu
+python -m zoo.board_games.entry.train_bot chinese_chess muzero --bot-difficulty random --max-env-step 10000 --cpu
 ```
 
 For training options and checkpoint evaluation, see the [Xiangqi guide](https://github.com/opendilab/LightZero/tree/main/zoo/board_games/chinese_chess).

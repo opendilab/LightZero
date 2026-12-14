@@ -174,7 +174,7 @@ python3<span class="w"> </span>-u<span class="w"> </span>zoo/board_games/tictact
 <section id="id4">
 <h3>与内置中国象棋对手训练<a class="headerlink" href="#id4" title="Permalink to this heading"></a></h3>
 <p>在仓库根目录运行 MuZero 示例，对手为固定的随机策略。同一个入口也接受 <code class="docutils literal notranslate"><span class="pre">alphazero</span></code>。</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>-m<span class="w"> </span>zoo.board_games.chinese_chess.entry.train_random_bot<span class="w"> </span>muzero<span class="w"> </span>--max-env-step<span class="w"> </span><span class="m">10000</span><span class="w"> </span>--cpu
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>-m<span class="w"> </span>zoo.board_games.entry.train_bot<span class="w"> </span>chinese_chess<span class="w"> </span>muzero<span class="w"> </span>--bot-difficulty<span class="w"> </span>random<span class="w"> </span>--max-env-step<span class="w"> </span><span class="m">10000</span><span class="w"> </span>--cpu
 </pre></div>
 </div>
 <p>训练参数与模型评估命令见<a class="reference external" href="https://github.com/opendilab/LightZero/blob/main/zoo/board_games/chinese_chess/README_zh.md">中国象棋说明</a>。</p>

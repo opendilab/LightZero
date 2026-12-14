@@ -189,7 +189,7 @@ python3<span class="w"> </span>-u<span class="w"> </span>zoo/board_games/tictact
 <section id="train-against-the-built-in-xiangqi-opponent">
 <h3>Train against the built-in Xiangqi opponent<a class="headerlink" href="#train-against-the-built-in-xiangqi-opponent" title="Permalink to this heading"></a></h3>
 <p>From the repository root, run the MuZero example against a fixed random opponent. The same entry point accepts <code class="docutils literal notranslate"><span class="pre">alphazero</span></code>.</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>-m<span class="w"> </span>zoo.board_games.chinese_chess.entry.train_random_bot<span class="w"> </span>muzero<span class="w"> </span>--max-env-step<span class="w"> </span><span class="m">10000</span><span class="w"> </span>--cpu
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>-m<span class="w"> </span>zoo.board_games.entry.train_bot<span class="w"> </span>chinese_chess<span class="w"> </span>muzero<span class="w"> </span>--bot-difficulty<span class="w"> </span>random<span class="w"> </span>--max-env-step<span class="w"> </span><span class="m">10000</span><span class="w"> </span>--cpu
 </pre></div>
 </div>
 <p>For training options and checkpoint evaluation, see the <a class="reference external" href="https://github.com/opendilab/LightZero/tree/main/zoo/board_games/chinese_chess">Xiangqi guide</a>.</p>
