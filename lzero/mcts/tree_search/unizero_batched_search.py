@@ -30,7 +30,7 @@ class BatchedUniZeroSearch:
         children = {root: {} for root in range(roots.num)}
         depths = [0] * roots.num
 
-        def simulate(root):
+        def search_root(root):
             for visit in range(cfg.num_simulations):
                 result = mz_tree.ResultsWrapper(1, root_offset=root)
                 expansions, rows, actions, to_play = mz_tree.batch_traverse(
@@ -39,13 +39,14 @@ class BatchedUniZeroSearch:
                 )
                 parent = (expansions[0], rows[0])
                 action = actions[0]
-                if (parent, action) not in self.predictions:
+                edge = (parent, action)
+                if edge in self.predictions:
+                    self.prefetch_hits += 1
+                else:
                     width = min(cfg.mcts_sibling_batch_size, cfg.num_simulations - visit)
                     yield parent, result.sibling_actions(width)[0]
-                else:
-                    self.prefetch_hits += 1
-                latent, raw, reward, value, policy = self.predictions.pop((parent, action))
-                self.contexts[visit + 1, root] = raw
+                latent, history, reward, value, policy = self.predictions.pop(edge)
+                self.contexts[visit + 1, root] = history
                 depth = result.get_search_len()[0]
                 if depth == 1:
                     children[root][action] = latent
@@ -53,20 +54,17 @@ class BatchedUniZeroSearch:
                 mz_tree.batch_backpropagate(visit + 1, cfg.discount_factor, [reward], [value],
                                             [policy], stats, result, to_play)
 
-        searches = [simulate(root) for root in range(roots.num)]
+        searches = [search_root(root) for root in range(roots.num)]
         while True:
-            by_length = defaultdict(list)
+            edges = []
             for search in searches:
                 request = next(search, None)
                 if request is not None:
                     parent, actions = request
-                    edges = by_length[self.contexts[parent].shape[0]]
                     edges.extend((parent, action) for action in actions if (parent, action) not in self.predictions)
-            if not by_length:
+            if not edges:
                 break
-            self.selection_rounds += 1
-            for edges in by_length.values():
-                self._predict(edges)
+            self._predict_round(edges)
         return children, [depth / max(1, cfg.num_simulations) for depth in depths]
 
     def search_leaves(self, roots, cfg):
@@ -83,19 +81,15 @@ class BatchedUniZeroSearch:
             batch = mz_tree.LeafBatch(
                 roots, stats, limits, cfg.pb_c_base, cfg.pb_c_init, cfg.discount_factor, cfg.deterministic
             )
-            expansions, rows, actions, distances = batch.requests()
-            if not rows:
+            parent_indices, root_indices, actions, search_depths = batch.requests()
+            if not root_indices:
                 raise RuntimeError('Concurrent PUCT found no leaves before reaching its visit budget.')
-            self.selection_rounds += 1
-            edges = list(zip(zip(expansions, rows), actions))
-            by_length = defaultdict(list)
-            for edge in edges:
-                by_length[self.contexts[edge[0]].shape[0]].append(edge)
-            for group in by_length.values():
-                self._predict(group)
+            edges = [((parent, root), action) for parent, root, action in zip(parent_indices, root_indices, actions)]
+            self._predict_round(edges)
 
             indices, rewards, values, policies = [], [], [], []
-            for root, action, depth, edge in zip(rows, actions, distances, edges):
+            for edge, depth in zip(edges, search_depths):
+                (_, root), action = edge
                 latent, history, reward, value, policy = self.predictions.pop(edge)
                 visits[root] += 1
                 self.contexts[visits[root], root] = history
@@ -110,19 +104,29 @@ class BatchedUniZeroSearch:
             limits = [min(cfg.mcts_leaf_batch_size, cfg.num_simulations - visit) for visit in visits]
         return children, [depth / max(1, cfg.num_simulations) for depth in depths]
 
-    def _predict(self, edges):
+    def _predict_round(self, edges):
+        """Batch the current edge requests by parent history length."""
+        self.selection_rounds += 1
+        by_length = defaultdict(list)
+        for edge in edges:
+            parent, _ = edge
+            by_length[self.contexts[parent].shape[0]].append(edge)
+        for batch in by_length.values():
+            self._predict_batch(batch)
+
+    def _predict_batch(self, edges):
         self.batches += 1
         self.edges_evaluated += len(edges)
         self.inference_batch_sizes[len(edges)] += 1
         model = self.model
         contexts = torch.stack([self.contexts[parent] for parent, _ in edges])
         actions = torch.tensor([action for _, action in edges], device=model.device)
-        rewards, states, policies, values, raw = model.predict_mcts_edges(contexts, actions)
+        rewards, latents, policies, values, child_contexts = model.predict_mcts_edges(contexts, actions)
         packed = torch.cat((self.reward_transform(rewards).reshape(-1, 1),
-                            self.value_transform(values).reshape(-1, 1), policies, states), dim=1)
+                            self.value_transform(values).reshape(-1, 1), policies, latents), dim=1)
         outputs = packed.detach().cpu().numpy()
         for i, edge in enumerate(edges):
             reward, value = outputs[i, :2]
             policy = outputs[i, 2:2 + policies.size(1)].tolist()
             child = outputs[i, 2 + policies.size(1):][np.newaxis, :]
-            self.predictions[edge] = child, raw[i], float(reward), float(value), policy
+            self.predictions[edge] = child, child_contexts[i], float(reward), float(value), policy

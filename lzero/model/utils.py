@@ -3,6 +3,7 @@ Overview:
     This file provides a set of utility functions for probing network parameters and gradients.
     These tools are helpful for analyzing and debugging the inner workings of various models.
 """
+from contextlib import contextmanager
 from typing import List, Tuple, Union, Dict, Type, Optional
 
 import numpy as np
@@ -48,7 +49,10 @@ def compute_effective_rank(singular_values: np.ndarray) -> float:
         - float: The calculated effective rank.
     """
     # Normalize singular values to form a probability distribution.
-    norm_sv = singular_values / np.sum(np.abs(singular_values))
+    total = np.sum(np.abs(singular_values))
+    if total == 0:
+        return 0.0
+    norm_sv = singular_values / total
     entropy = 0.0
     for p in norm_sv:
         if p > 1e-8:  # Avoid log(0)
@@ -80,6 +84,20 @@ class IntermediateOutputHook:
         self.outputs.clear()
 
 
+def _forward_for_diagnostics(model, inputs):
+    training_modes = [(module, module.training) for module in model.modules()]
+    try:
+        model.eval()
+        with torch.no_grad():
+            if isinstance(inputs, (list, tuple)):
+                model(*inputs)
+            else:
+                model(inputs)
+    finally:
+        for module, training in training_modes:
+            module.training = training
+
+
 def calculate_effective_rank(
     model: nn.Module,
     inputs: Union[torch.Tensor, List[torch.Tensor]],
@@ -107,15 +125,10 @@ def calculate_effective_rank(
     hook = IntermediateOutputHook()
     handle = representation_module.register_forward_hook(hook)
 
-    model.eval()
-    with torch.no_grad():
-        if isinstance(inputs, (list, tuple)):
-            _ = model(*inputs)
-        else:
-            _ = model(inputs)
-
-    # Always remove the hook to prevent memory leaks.
-    handle.remove()
+    try:
+        _forward_for_diagnostics(model, inputs)
+    finally:
+        handle.remove()
 
     if not hook.outputs:
         raise RuntimeError("No outputs were captured from the representation layer.")
@@ -124,9 +137,11 @@ def calculate_effective_rank(
     rep_tensor = torch.cat(hook.outputs, dim=0) if len(hook.outputs) > 1 else hook.outputs[0]
 
     # Reshape the representation to a 2D matrix (samples, features).
-    rep_tensor = rep_tensor.view(rep_tensor.size(0), -1)
+    rep_tensor = rep_tensor.reshape(rep_tensor.size(0), -1)
 
     # Compute singular values using SVD.
+    if rep_tensor.dtype not in (torch.float32, torch.float64):
+        rep_tensor = rep_tensor.float()
     singular_values = np.linalg.svd(rep_tensor.cpu().numpy(), full_matrices=False, compute_uv=False)
 
     # Calculate the effective rank.
@@ -163,80 +178,53 @@ def calculate_dormant_ratio(
     dormant_threshold: float = 1e-2,
     target_modules: Tuple[Type[nn.Module], ...] = (nn.Conv2d, nn.Linear),
 ) -> Dict[str, float]:
-    """
-    Overview:
-        Calculates the dormant ratio (percentage of neurons with activation below a threshold) for
-        different parts of a model (e.g., encoder, transformer, head). It assumes the model has
-        attributes like `encoder`, `transformer`, or `head_dict`.
+    """Measure the activation ratios in an evaluation forward pass."""
+    with capture_dormant_ratio(model, dormant_threshold, target_modules) as ratios:
+        _forward_for_diagnostics(model, inputs)
+    return ratios
 
-    Arguments:
-        - model (:obj:`nn.Module`): The model to evaluate, expected to have `encoder`, `transformer`, or `head_dict` attributes.
-        - inputs (:obj:`Union[torch.Tensor, List[torch.Tensor]]`): The inputs for the model's forward pass.
-        - dormant_threshold (:obj:`float`): The activation threshold for defining a dormant neuron. Defaults to 1e-2.
-        - target_modules (:obj:`Tuple[Type[nn.Module], ...]`): A tuple of module types to attach hooks to.
 
-    Returns:
-        - Dict[str, float]: A dictionary containing the dormant ratios for each model part and a global ratio.
-    """
-    parts = {}
-    if hasattr(model, "encoder"):
-        parts["encoder"] = model.encoder
-    if hasattr(model, "transformer"):
-        parts["transformer"] = model.transformer
-    if hasattr(model, "head_dict"):
-        parts["head"] = model.head_dict
-
-    # Fallback for models that don't have the standard part attributes.
+@contextmanager
+def capture_dormant_ratio(
+    model: nn.Module,
+    dormant_threshold: float = 1e-2,
+    target_modules: Tuple[Type[nn.Module], ...] = (nn.Conv2d, nn.Linear),
+):
+    """Populate per-part and global ratios from the enclosed forward pass."""
+    parts = {name: getattr(model, attr) for name, attr in (
+        ('encoder', 'encoder'), ('transformer', 'transformer'), ('head', 'head_dict'),
+    ) if hasattr(model, attr)}
     if not parts:
-        parts["model"] = model
+        parts['model'] = model
 
-    hooks_dict = {part: [] for part in parts}
-    hook_handles = []
+    hooks = {name: [] for name in parts}
+    handles = []
+    ratios = {}
+    try:
+        for name, part in parts.items():
+            for module in part.modules():
+                if isinstance(module, target_modules):
+                    hook = IntermediateOutputHook()
+                    hooks[name].append(hook)
+                    handles.append(module.register_forward_hook(hook))
+        yield ratios
+    finally:
+        for handle in handles:
+            handle.remove()
 
-    # Register a forward hook for each target module in each part.
-    for part_name, submodule in parts.items():
-        for name, module in submodule.named_modules():
-            if isinstance(module, target_modules):
-                hook = IntermediateOutputHook()
-                full_name = f"{part_name}/{name}"
-                hooks_dict[part_name].append((full_name, hook))
-                handle = module.register_forward_hook(hook)
-                hook_handles.append(handle)
-
-    model.eval()
-    with torch.no_grad():
-        if isinstance(inputs, (list, tuple)):
-            _ = model(*inputs)
-        else:
-            _ = model(inputs)
-
-    results = {}
-    total_global = 0
-    dormant_global = 0
-
-    # Calculate dormant stats from captured outputs.
-    for part, hooks in hooks_dict.items():
+    total = 0
+    dormant = 0
+    for name, part_hooks in hooks.items():
         part_total = 0
         part_dormant = 0
-        for full_name, hook in hooks:
+        for hook in part_hooks:
             layer_total, layer_dormant = compute_dormant_stats(hook.outputs, dormant_threshold)
             part_total += layer_total
             part_dormant += layer_dormant
-        
-        results[part] = (part_dormant / part_total) * 100.0 if part_total > 0 else 0.0
-        total_global += part_total
-        dormant_global += part_dormant
-
-    results["global"] = (dormant_global / total_global) * 100.0 if total_global > 0 else 0.0
-
-    # Clean up all hooks.
-    for handle in hook_handles:
-        handle.remove()
-    for hooks in hooks_dict.values():
-        for _, hook in hooks:
-            hook.clear()
-
-    return results
+        ratios[name] = 100.0 * part_dormant / part_total if part_total else 0.0
+        total += part_total
+        dormant += part_dormant
+    ratios['global'] = 100.0 * dormant / total if total else 0.0
 
 
 def renormalize(inputs: torch.Tensor, first_dim: int = 1) -> torch.Tensor:

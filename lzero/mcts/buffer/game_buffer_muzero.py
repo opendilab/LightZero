@@ -7,7 +7,7 @@ from ding.utils import BUFFER_REGISTRY, EasyTimer
 from lzero.mcts.tree_search.mcts_ctree import MuZeroMCTSCtree as MCTSCtree
 from lzero.mcts.tree_search.mcts_ptree import MuZeroMCTSPtree as MCTSPtree
 from lzero.mcts.utils import prepare_observation
-from lzero.policy import DiscreteSupport, to_detach_cpu_numpy, concat_output, inverse_scalar_transform
+from lzero.policy import DiscreteSupport, InverseScalarTransform, concat_output, inverse_scalar_transform, to_detach_cpu_numpy
 from .game_buffer import GameBuffer
 
 if TYPE_CHECKING:
@@ -465,6 +465,11 @@ class MuZeroGameBuffer(GameBuffer):
         # Return the float value of the reward.
         return float(r)
 
+    def _decode_value_prediction(self, value: torch.Tensor) -> torch.Tensor:
+        if getattr(self._cfg.model, 'categorical_distribution', True):
+            return inverse_scalar_transform(value, self.value_support)
+        return InverseScalarTransform(self.value_support, categorical_distribution=False)(value)
+
     def _compute_undiscounted_board_game_targets(
             self, rewards_list, positions, td_steps_list, bootstrap_values, to_play_segment
     ):
@@ -528,7 +533,7 @@ class MuZeroGameBuffer(GameBuffer):
                     tensor = torch.from_numpy(observations).to(self._cfg.device)
                     kwargs = {} if self.task_id is None else {'task_id': self.task_id}
                     output = model.initial_inference(tensor, **kwargs)
-                    values = inverse_scalar_transform(output.value, self.value_support)
+                    values = self._decode_value_prediction(output.value)
                     value_list[indices] = values.cpu().numpy().reshape(-1)
             if not np.isfinite(value_list).all():
                 raise FloatingPointError('MuZero target network returned a non-finite bootstrap value')
@@ -649,7 +654,7 @@ class MuZeroGameBuffer(GameBuffer):
                 [m_output.latent_state, m_output.value, m_output.policy_logits] = to_detach_cpu_numpy(
                     [
                         m_output.latent_state,
-                        inverse_scalar_transform(m_output.value, self.value_support),
+                        self._decode_value_prediction(m_output.value),
                         m_output.policy_logits
                     ]
                 )
@@ -657,7 +662,7 @@ class MuZeroGameBuffer(GameBuffer):
                 network_output.append(m_output)
 
             _, reward_pool, policy_logits_pool, latent_state_roots = concat_output(network_output, data_type='muzero')
-            reward_pool = reward_pool.squeeze().tolist()
+            reward_pool = reward_pool.reshape(-1).tolist()
             policy_logits_pool = policy_logits_pool.tolist()
             noises = [
                 np.random.dirichlet([self._cfg.root_dirichlet_alpha] * self.action_space_size

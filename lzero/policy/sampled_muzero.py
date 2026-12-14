@@ -852,7 +852,7 @@ class SampledMuZeroPolicy(MuZeroPolicy):
                 ]
             else:
                 legal_actions = [
-                    [i for i, x in enumerate(action_mask[j]) if x == 1] for j in range(active_collect_env_num)
+                    np.flatnonzero(np.asarray(action_mask[j]) == 1).tolist() for j in range(active_collect_env_num)
                 ]
 
             if self._cfg.mcts_ctree:
@@ -983,7 +983,7 @@ class SampledMuZeroPolicy(MuZeroPolicy):
                 ]
             else:
                 legal_actions = [
-                    [i for i, x in enumerate(action_mask[j]) if x == 1] for j in range(active_eval_env_num)
+                    np.flatnonzero(np.asarray(action_mask[j]) == 1).tolist() for j in range(active_eval_env_num)
                 ]
 
             # cpp mcts_tree

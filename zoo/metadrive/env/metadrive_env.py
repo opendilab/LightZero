@@ -100,7 +100,10 @@ class MetaDriveEnv(BaseEnv):
         self._init_flag = True
         self._reward_space = gym.spaces.Box(low=-float('inf'), high=float('inf'), shape=(1, ))
         self._action_space = self._env.action_space
-        self._observation_space = self._env.observation_space
+        raw_space = self._env.observation_space
+        self._observation_space = gym.spaces.Box(
+            low=np.moveaxis(raw_space.low, -1, 0), high=np.moveaxis(raw_space.high, -1, 0), dtype=np.float32
+        )
 
         # bird view
         self.show_bird_view = False
@@ -112,19 +115,9 @@ class MetaDriveEnv(BaseEnv):
         Returns:
             - metadrive_obs (:obj:`dict`): An observation dict for the MetaDrive env which includes ``observation``, ``action_mask``, ``to_play``.
         """
-        obs = self._env.reset(*args, **kwargs)
-        obs = to_ndarray(obs, dtype=np.float32)
-        if isinstance(obs, np.ndarray) and len(obs.shape) == 3:
-            # obs = obs.transpose((2, 0, 1))
-            obs = obs
-        elif isinstance(obs, dict):
-            vehicle_state = obs['vehicle_state']
-            # birdview = obs['birdview'].transpose((2, 0, 1))
-            birdview = obs['birdview']
-            obs = {'vehicle_state': vehicle_state, 'birdview': birdview}
+        obs = self._format_observation(self._env.reset(*args, **kwargs))
         self._eval_episode_return = 0.0
         self._arrive_dest = False
-        self._observation_space = self._env.observation_space
         
         metadrive_obs = {}
         metadrive_obs['observation'] = obs 
@@ -150,15 +143,7 @@ class MetaDriveEnv(BaseEnv):
         if self.show_bird_view:
             draw_multi_channels_top_down_observation(obs, show_time=0.5)
         self._eval_episode_return += rew
-        obs = to_ndarray(obs, dtype=np.float32)
-        if isinstance(obs, np.ndarray) and len(obs.shape) == 3:
-            # obs = obs.transpose((2, 0, 1))
-            obs = obs
-        elif isinstance(obs, dict):
-            vehicle_state = obs['vehicle_state']
-            # birdview = obs['birdview'].transpose((2, 0, 1))
-            birdview = obs['birdview']
-            obs = {'vehicle_state': vehicle_state, 'birdview': birdview}
+        obs = self._format_observation(obs)
         rew = to_ndarray([rew], dtype=np.float32)
         if done:
             info['eval_episode_return'] = self._eval_episode_return
@@ -167,6 +152,15 @@ class MetaDriveEnv(BaseEnv):
         metadrive_obs['action_mask'] = None 
         metadrive_obs['to_play'] = -1 
         return BaseEnvTimestep(metadrive_obs, rew, done, info)
+
+    @staticmethod
+    def _format_observation(obs):
+        obs = to_ndarray(obs, dtype=np.float32)
+        if isinstance(obs, dict):
+            obs['birdview'] = np.ascontiguousarray(np.moveaxis(obs['birdview'], -1, 0))
+        elif obs.ndim == 3:
+            obs = np.ascontiguousarray(np.moveaxis(obs, -1, 0))
+        return obs
     
     def seed(self, seed: int, dynamic_seed: bool = True) -> None:
         """

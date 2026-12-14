@@ -378,7 +378,7 @@ class MuZeroCollector(ISerialCollector):
         pad_root_values_lst = game_segments[i].root_value_segment[beg_index_val:end_index_val]
 
         if self.policy_config.use_ture_chance_label_in_chance_encoder:
-            chance_lst = game_segments[i].chance_segment[beg_index_rew:end_index_rew]
+            chance_lst = game_segments[i].chance_segment[:end_index_ac + 1]
         
         if self.policy_config.gumbel_algo:
             pad_improved_policy_prob = game_segments[i].improved_policy_probs[beg_index_val:end_index_val]
@@ -612,11 +612,13 @@ class MuZeroCollector(ISerialCollector):
                             game_segments[env_id].store_search_stats(distributions_dict[env_id], value_dict[env_id])
 
                     # Append the current transition to the game segment.
-                    append_args = (actions[env_id], to_ndarray(obs['observation']), reward, action_mask_dict[env_id], to_play_dict[env_id])
+                    append_kwargs = {'timestep': timestep_dict[env_id]}
                     if self.policy_config.use_ture_chance_label_in_chance_encoder:
-                        append_args += (chance_dict[env_id],)
-                    append_args += (timestep_dict[env_id],)
-                    game_segments[env_id].append(*append_args)
+                        append_kwargs['chance'] = chance_dict[env_id]
+                    game_segments[env_id].append(
+                        actions[env_id], to_ndarray(obs['observation']), reward,
+                        action_mask_dict[env_id], to_play_dict[env_id], **append_kwargs
+                    )
 
                     # Update state dictionaries for the next step.
                     action_mask_dict[env_id] = to_ndarray(obs['action_mask'])
@@ -624,6 +626,9 @@ class MuZeroCollector(ISerialCollector):
                     timestep_dict[env_id] = to_ndarray(obs.get('timestep', -1))
                     if self.policy_config.use_ture_chance_label_in_chance_encoder:
                         chance_dict[env_id] = to_ndarray(obs['chance'])
+                        if done:
+                            # The final observation supplies the outcome of the last action.
+                            game_segments[env_id].chance_segment.append(chance_dict[env_id])
 
                     dones[env_id] = done if not self.policy_config.ignore_done else False
                     

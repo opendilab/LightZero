@@ -1,4 +1,5 @@
 import copy
+from contextlib import nullcontext
 from typing import List, Dict, Tuple, Union, Optional
 
 import numpy as np
@@ -10,7 +11,7 @@ from ding.utils import POLICY_REGISTRY
 
 from lzero.mcts import MuZeroMCTSCtree as MCTSCtree
 from lzero.model import ImageTransforms
-from lzero.model.utils import cal_dormant_ratio
+from lzero.model.utils import capture_dormant_ratio
 from lzero.policy import (
     scalar_transform,
     InverseScalarTransform,
@@ -132,6 +133,7 @@ class MuZeroMTPolicy(MuZeroPolicy):
         game_segment_length=200,
         eval_offline=False,
         cal_dormant_ratio=False,
+        dormant_threshold=1e-2,
         analysis_sim_norm=False,
         analysis_dormant_ratio=False,
 
@@ -365,16 +367,18 @@ class MuZeroMTPolicy(MuZeroPolicy):
             target_value_categorical = phi_transform(self.value_support, transformed_target_value)
 
             # Initial inference.
-            network_output = self._learn_model.initial_inference(obs_batch, task_id=task_id)
+            encoder_diagnostics = (
+                capture_dormant_ratio(self._learn_model.representation_network, self._cfg.dormant_threshold)
+                if self._cfg.cal_dormant_ratio else nullcontext()
+            )
+            with encoder_diagnostics as encoder_ratios:
+                network_output = self._learn_model.initial_inference(obs_batch, task_id=task_id)
+            if encoder_ratios is not None:
+                self.dormant_ratio_encoder = encoder_ratios['global']
 
             latent_state, reward, value, policy_logits = mz_network_output_unpack(network_output)
 
             # Log Dormant Ratio and L2 Norm.
-            if self._cfg.cal_dormant_ratio:
-                self.dormant_ratio_encoder = cal_dormant_ratio(
-                    self._learn_model.representation_network, obs_batch.detach(),
-                    percentage=self._cfg.dormant_threshold
-                )
             latent_state_l2_norms = torch.norm(latent_state.view(latent_state.shape[0], -1), p=2, dim=1).mean()
 
             # Inverse transform value.
@@ -406,29 +410,17 @@ class MuZeroMTPolicy(MuZeroPolicy):
             # Unroll loop for multiple steps.
             for step_k in range(self._cfg.num_unroll_steps):
                 # Recurrent inference using the dynamics function.
-                network_output = self._learn_model.recurrent_inference(latent_state, action_batch[:, step_k])
+                dynamics_diagnostics = (
+                    capture_dormant_ratio(self._learn_model.dynamics_network, self._cfg.dormant_threshold)
+                    if step_k == self._cfg.num_unroll_steps - 1 and self._cfg.cal_dormant_ratio else nullcontext()
+                )
+                with dynamics_diagnostics as dynamics_ratios:
+                    network_output = self._learn_model.recurrent_inference(latent_state, action_batch[:, step_k])
+                if dynamics_ratios is not None:
+                    self.dormant_ratio_dynamics = dynamics_ratios['global']
                 latent_state, reward, value, policy_logits = mz_network_output_unpack(network_output)
 
                 # Log Dormant Ratio for the dynamics network.
-                if step_k == self._cfg.num_unroll_steps - 1 and self._cfg.cal_dormant_ratio:
-                    action_tmp = action_batch[:, step_k]
-                    if len(action_tmp.shape) == 1:
-                        action_tmp = action_tmp.unsqueeze(-1)
-                    # Convert action to one-hot encoding.
-                    action_one_hot = torch.zeros(action_tmp.shape[0], policy_logits.shape[-1], device=action_tmp.device)
-                    action_tmp = action_tmp.long()
-                    action_one_hot.scatter_(1, action_tmp, 1)
-                    action_encoding_tmp = action_one_hot.unsqueeze(-1).unsqueeze(-1)
-                    action_encoding = action_encoding_tmp.expand(
-                        latent_state.shape[0], policy_logits.shape[-1], latent_state.shape[2], latent_state.shape[3]
-                    )
-                    state_action_encoding = torch.cat((latent_state, action_encoding), dim=1)
-                    self.dormant_ratio_dynamics = cal_dormant_ratio(
-                        self._learn_model.dynamics_network,
-                        state_action_encoding.detach(),
-                        percentage=self._cfg.dormant_threshold
-                    )
-
                 # Inverse transform value.
                 original_value = self.inverse_scalar_transform_handle(value)
 

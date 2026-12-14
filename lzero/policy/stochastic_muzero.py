@@ -272,8 +272,6 @@ class StochasticMuZeroPolicy(MuZeroPolicy):
         self.value_inverse_scalar_transform_handle = InverseScalarTransform(self.value_support, self._cfg.model.categorical_distribution)
         self.reward_inverse_scalar_transform_handle = InverseScalarTransform(self.reward_support, self._cfg.model.categorical_distribution)
 
-        self.mse_loss = torch.nn.MSELoss()
-
     def _forward_learn(self, data: Tuple[torch.Tensor]) -> Dict[str, Union[float, int]]:
         """
         Overview:
@@ -297,10 +295,6 @@ class StochasticMuZeroPolicy(MuZeroPolicy):
             obs_batch_orig, action_batch, mask_batch, indices, weights, make_time = current_batch
         target_reward, target_value, target_policy = target_batch
         
-        if self._cfg.use_ture_chance_label_in_chance_encoder:
-            chance_batch = torch.Tensor(chance_batch).to(self._cfg.device)
-            chance_one_hot_batch = torch.nn.functional.one_hot(chance_batch.long(), self._cfg.model.chance_space_size)
-
         obs_batch, obs_target_batch = prepare_obs(obs_batch_orig, self._cfg)
         obs_list_for_chance_encoder = [obs_batch]
 
@@ -324,6 +318,13 @@ class StochasticMuZeroPolicy(MuZeroPolicy):
         ]
         [mask_batch, target_reward, target_value, target_policy,
          weights] = to_torch_float_tensor(data_list, self._cfg.device)
+
+        chance_mask = mask_batch.bool()
+        if self._cfg.use_ture_chance_label_in_chance_encoder:
+            chance_batch = torch.as_tensor(chance_batch, dtype=torch.long, device=self._cfg.device)
+            chance_mask = chance_mask & (chance_batch != -1)
+            chance_batch = chance_batch.masked_fill(~chance_mask, 0)
+            chance_one_hot_batch = torch.nn.functional.one_hot(chance_batch, self._cfg.model.chance_space_size)
 
         target_reward = target_reward.view(self._cfg.batch_size, -1)
         target_value = target_value.view(self._cfg.batch_size, -1)
@@ -397,11 +398,11 @@ class StochasticMuZeroPolicy(MuZeroPolicy):
                                       obs_list_for_chance_encoder[step_k + 1]), dim=1)
             chance_encoding, chance_one_hot = self._learn_model.chance_encode(concat_frame)
             if self._cfg.use_ture_chance_label_in_chance_encoder:
-                true_chance_code = chance_batch[:, step_k]
-                true_chance_one_hot = chance_one_hot_batch[:, step_k]
-                chance_code = true_chance_code
+                chance_code = chance_batch[:, step_k]
+                chance_target = chance_one_hot_batch[:, step_k]
             else:
                 chance_code = torch.argmax(chance_encoding, dim=1).long().unsqueeze(-1)
+                chance_target = chance_one_hot
             
             # unroll with the dynamics function: predict the next ``latent_state``, ``reward``,
             # given current ``afterstate`` and ``chance_code``.
@@ -439,33 +440,18 @@ class StochasticMuZeroPolicy(MuZeroPolicy):
             # ==============================================================
             policy_loss += cross_entropy_loss(policy_logits, target_policy[:, step_k + 1])
 
-            if self._cfg.use_ture_chance_label_in_chance_encoder:
-                afterstate_policy_loss += cross_entropy_loss(afterstate_policy_logits, true_chance_one_hot.detach())
+            valid_chance = chance_mask[:, step_k]
+            afterstate_policy_loss += cross_entropy_loss(
+                afterstate_policy_logits, chance_target.detach()
+            ) * valid_chance
+            commitment_loss += (chance_encoding - chance_target).square().mean(dim=1) * valid_chance
 
-                if self._cfg.analyze_chance_distribution:
-                    # visualize the avg softmax of afterstate_policy_logits
-                    visualize_avg_softmax(afterstate_policy_logits)
-                    # plot the argmax distribution of true_chance_one_hot
-                    plot_argmax_distribution(true_chance_one_hot)
-                    topK_values = range(1, self._cfg.model.chance_space_size+1)  # top_K values from 1 to 32
-                    # calculate the topK accuracy of afterstate_policy_logits and plot the topK accuracy curve.
-                    plot_topk_accuracy(afterstate_policy_logits, true_chance_one_hot, topK_values)
-
-                # The chance encoder is not used in the mcts, so we don't need to calculate the commitment loss.
-                commitment_loss += self.mse_loss(chance_encoding, true_chance_one_hot.float().detach())
-            else:
-                afterstate_policy_loss += cross_entropy_loss(afterstate_policy_logits, chance_one_hot.detach())
-
-                if self._cfg.analyze_chance_distribution:
-                    # visualize the avg softmax of afterstate_policy_logits
-                    visualize_avg_softmax(afterstate_policy_logits)
-                    # plot the argmax distribution of true_chance_one_hot
-                    plot_argmax_distribution(true_chance_one_hot)
-                    topK_values = range(1, self._cfg.model.chance_space_size+1)  # top_K values from 1 to 32
-                    # calculate the topK accuracy of afterstate_policy_logits and plot the topK accuracy curve.
-                    plot_topk_accuracy(afterstate_policy_logits, true_chance_one_hot, topK_values)
-
-                commitment_loss += self.mse_loss(chance_encoding, chance_one_hot.float())
+            if self._cfg.analyze_chance_distribution and valid_chance.any():
+                logits = afterstate_policy_logits[valid_chance]
+                targets = chance_target[valid_chance]
+                visualize_avg_softmax(logits)
+                plot_argmax_distribution(targets)
+                plot_topk_accuracy(logits, targets, range(1, self._cfg.model.chance_space_size + 1))
 
             afterstate_value_loss += cross_entropy_loss(afterstate_value, target_value_categorical[:, step_k])
             value_loss += cross_entropy_loss(value, target_value_categorical[:, step_k + 1])

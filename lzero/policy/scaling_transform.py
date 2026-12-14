@@ -90,7 +90,7 @@ class InverseScalarTransform:
                 was_1d = False
 
             value_probs = torch.softmax(logits, dim=1)
-            value = value_probs.mul_(self.value_support).sum(1, keepdim=True)
+            value = (value_probs * self.value_support).sum(1, keepdim=True)
 
             # If input was 1D, squeeze back to maintain shape consistency
             if was_1d:

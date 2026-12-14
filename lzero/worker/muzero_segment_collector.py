@@ -261,7 +261,7 @@ class MuZeroSegmentCollector(ISerialCollector):
         pad_reward_lst = game_segments[i].reward_segment[beg_index:end_index]
 
         if self.policy_config.use_ture_chance_label_in_chance_encoder:
-            chance_lst = game_segments[i].chance_segment[beg_index:end_index]
+            chance_lst = game_segments[i].chance_segment[:self.unroll_plus_td_steps + 1]
 
         beg_index = 0
         end_index = beg_index + self.unroll_plus_td_steps
@@ -612,6 +612,8 @@ class MuZeroSegmentCollector(ISerialCollector):
                     self.timestep_dict[env_id] = to_ndarray(obs.get('timestep', -1))
                     if self.policy_config.use_ture_chance_label_in_chance_encoder:
                         self.chance_dict[env_id] = to_ndarray(obs['chance'])
+                        if done:
+                            game_segments[env_id].chance_segment.append(self.chance_dict[env_id])
 
                     self.dones[env_id] = False if self.policy_config.ignore_done else done
                     if done:

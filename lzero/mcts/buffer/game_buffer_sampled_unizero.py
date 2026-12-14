@@ -6,7 +6,6 @@ import torch
 from ding.utils import BUFFER_REGISTRY
 
 from lzero.mcts.tree_search.mcts_ctree_sampled import SampledUniZeroMCTSCtree as MCTSCtree
-# from lzero.mcts.tree_search.mcts_ptree import MuZeroMCTSPtree as MCTSPtree
 from lzero.mcts.utils import prepare_observation, generate_random_actions_discrete
 from lzero.policy import DiscreteSupport, to_detach_cpu_numpy, inverse_scalar_transform
 from .game_buffer_unizero import UniZeroGameBuffer, _world_model_reanalysis_phase
@@ -84,7 +83,9 @@ class SampledUniZeroGameBuffer(UniZeroGameBuffer):
             # obtain the current_batch and prepare target context
             policy_re_context, current_batch = self._make_batch_for_reanalyze(batch_size, 1)
             # target policy: current_batch[1]: action, current_batch[2]: child_sampled_actions
-            self._compute_target_policy_reanalyzed(policy_re_context, policy._target_model, current_batch[1])
+            self._compute_target_policy_reanalyzed(
+                policy_re_context, policy._target_model, current_batch[1], current_batch[2]
+            )
             return dict(getattr(self, '_latest_reanalysis_diagnostics', {
                 'reanalyze/target_age_mean': 0.0,
                 'reanalyze/roots_refreshed': 0.0,
@@ -152,15 +153,7 @@ class SampledUniZeroGameBuffer(UniZeroGameBuffer):
                     1  # Number of sampled actions for actions_tmp is 1
                 )
 
-                # generate random padded `root_sampled_actions_tmp`
-                # root_sampled_action have different shape in mcts_ctree and mcts_ptree, thus we need to pad differently
-                reshape = True if self._cfg.mcts_ctree else False
-                root_sampled_actions_tmp += generate_random_actions_discrete(
-                    self._cfg.num_unroll_steps + 1 - len(root_sampled_actions_tmp),
-                    self.action_space_size,
-                    self._cfg.model.num_of_sampled_actions,
-                    reshape=reshape
-                )
+                root_sampled_actions_tmp = self._pad_discrete_sampled_action_window(root_sampled_actions_tmp)
 
             # obtain the input observations
             # pad if length of obs in game_segment is less than stack+num_unroll_steps
@@ -226,27 +219,44 @@ class SampledUniZeroGameBuffer(UniZeroGameBuffer):
             reward_value_context, policy._target_model, current_batch[3], current_batch[-1]  # current_batch[3] is batch_target_action
         )
 
-        batch_target_policies_non_re = self._compute_target_policy_non_reanalyzed(
+        batch_target_policies = self._compute_target_policy_non_reanalyzed(
             policy_non_re_context, self._cfg.model.num_of_sampled_actions
         )
 
-        if self._cfg.reanalyze_ratio > 0:
-            # target policy
-            batch_target_policies_re = self._compute_target_policy_reanalyzed(
-                policy_re_context, policy._target_model, current_batch[1]
+        if policy_re_context is not None:
+            reanalyzed_targets = self._compute_target_policy_reanalyzed(
+                policy_re_context, policy._target_model, current_batch[1], current_batch[2]
             )
-
-        if 0 < self._cfg.reanalyze_ratio < 1:
-            batch_target_policies = np.concatenate([batch_target_policies_re, batch_target_policies_non_re])
-        elif self._cfg.reanalyze_ratio == 1:
-            batch_target_policies = batch_target_policies_re
-        elif self._cfg.reanalyze_ratio == 0:
-            batch_target_policies = batch_target_policies_non_re
+            if policy_non_re_context is not None:
+                batch_target_policies = np.concatenate([reanalyzed_targets, batch_target_policies])
+            else:
+                batch_target_policies = reanalyzed_targets
 
         target_batch = [batch_rewards, batch_target_values, batch_target_policies]
         # a batch contains the current_batch and the target_batch
         train_data = [current_batch, target_batch]
         return train_data
+
+    def _pad_discrete_sampled_actions(self, actions):
+        ids = np.asarray(actions, dtype=np.int64).reshape(-1)
+        padded = np.full((self._cfg.model.num_of_sampled_actions, 1), -1, dtype=np.int64)
+        padded[:ids.size, 0] = ids
+        return padded
+
+    def _pad_discrete_sampled_action_window(self, actions):
+        rows = [self._pad_discrete_sampled_actions(ids) for ids in actions]
+        return rows + [self._pad_discrete_sampled_actions([])] * (self._cfg.num_unroll_steps + 1 - len(rows))
+
+    def _compute_target_policy_non_reanalyzed(self, policy_non_re_context, policy_shape):
+        if policy_non_re_context is None:
+            return []
+        positions, visits, lengths, _, _ = policy_non_re_context
+        num_steps = self._cfg.num_unroll_steps + 1
+        targets = np.zeros((len(positions), num_steps, policy_shape), dtype=np.float32)
+        for row, (start, trajectory, length) in enumerate(zip(positions, visits, lengths)):
+            for step, policy in enumerate(trajectory[start:min(start + num_steps, length)]):
+                targets[row, step, :len(policy)] = policy
+        return targets
 
     def _make_batch(self, batch_size: int, reanalyze_ratio: float) -> Tuple[Any]:
         """
@@ -311,15 +321,7 @@ class SampledUniZeroGameBuffer(UniZeroGameBuffer):
                     1  # Number of sampled actions for actions_tmp is 1
                 )
 
-                # generate random padded `root_sampled_actions_tmp`
-                # root_sampled_action have different shape in mcts_ctree and mcts_ptree, thus we need to pad differently
-                reshape = True if self._cfg.mcts_ctree else False
-                root_sampled_actions_tmp += generate_random_actions_discrete(
-                    self._cfg.num_unroll_steps + 1 - len(root_sampled_actions_tmp),
-                    self.action_space_size,
-                    self._cfg.model.num_of_sampled_actions,
-                    reshape=reshape
-                )
+                root_sampled_actions_tmp = self._pad_discrete_sampled_action_window(root_sampled_actions_tmp)
 
             # TODO: check the effect
             timestep_tmp += [
@@ -348,6 +350,8 @@ class SampledUniZeroGameBuffer(UniZeroGameBuffer):
                     np.random.randn(self.action_space_size)
                     for _ in range(self._cfg.num_unroll_steps - len(bootstrap_action_tmp))
                 ]
+            else:
+                bootstrap_action_tmp += [0] * (self._cfg.num_unroll_steps - len(bootstrap_action_tmp))
             bootstrap_action_list.append(bootstrap_action_tmp)
 
         # formalize the input observations
@@ -483,7 +487,9 @@ class SampledUniZeroGameBuffer(UniZeroGameBuffer):
         ]
         return policy_re_context
 
-    def _compute_target_policy_reanalyzed(self, policy_re_context: List[Any], model: Any, batch_action) -> np.ndarray:
+    def _compute_target_policy_reanalyzed(
+            self, policy_re_context: List[Any], model: Any, batch_action, batch_sampled_actions
+    ) -> np.ndarray:
         """
         Overview:
             prepare policy targets from the reanalyzed context of policies
@@ -494,7 +500,6 @@ class SampledUniZeroGameBuffer(UniZeroGameBuffer):
         """
         if policy_re_context is None:
             return []
-        batch_target_policies_re = []
 
         # for board games
         policy_obs_list, policy_mask, pos_in_game_segment_list, batch_index_list, child_visits, root_sampled_actions, root_values, game_segment_lens, action_mask_segment, \
@@ -506,6 +511,7 @@ class SampledUniZeroGameBuffer(UniZeroGameBuffer):
             history_action_segment = [[] for _ in pos_in_game_segment_list]
         transition_batch_size = len(policy_obs_list)
         game_segment_batch_size = len(pos_in_game_segment_list)
+        batch_action = batch_action[:game_segment_batch_size]
 
         root_timesteps, sequence_start_timesteps = self._preprocess_reanalyze_timesteps(
             timestep_segment, pos_in_game_segment_list
@@ -547,7 +553,7 @@ class SampledUniZeroGameBuffer(UniZeroGameBuffer):
                 )
                 root_token_contexts = model.world_model.build_reanalysis_root_token_contexts(
                     latent_state_roots=latent_state_roots,
-                    batch_actions=batch_action[:self.reanalyze_num],
+                    batch_actions=batch_action,
                     roots_per_sequence=self._cfg.num_unroll_steps + 1,
                     history_latent_segment=history_latent_segment,
                     history_action_segment=history_action_segment,
@@ -557,105 +563,50 @@ class SampledUniZeroGameBuffer(UniZeroGameBuffer):
                 np.random.dirichlet([self._cfg.root_dirichlet_alpha] * self._cfg.model.num_of_sampled_actions
                                     ).astype(np.float32).tolist() for _ in range(transition_batch_size)
             ]
-            if self._cfg.mcts_ctree:
-                (
-                    roots_distributions,
-                    reanalyzed_root_values,
-                    reanalyzed_roots_sampled_actions,
-                ) = self._search_sampled_reanalyzed_roots_in_chunks(
-                    model=model,
-                    latent_state_roots=latent_state_roots,
-                    legal_actions=legal_actions,
-                    noises=noises,
-                    reward_pool=reward_pool,
-                    policy_logits_pool=policy_logits_pool,
-                    to_play=to_play,
-                    root_timesteps=root_timesteps,
-                    root_token_contexts=root_token_contexts,
-                )
-            else:
-                # python mcts_tree
-                roots = MCTSPtree.roots(transition_batch_size, legal_actions)
-                roots.prepare(self._cfg.root_noise_weight, noises, reward_pool, policy_logits_pool, to_play)
-                # do MCTS for a new policy with the recent target model
-                if self.task_id is not None:
-                    MCTSPtree(self._cfg).search(roots, model, latent_state_roots, to_play, task_id=self.task_id)
+            (
+                roots_distributions, reanalyzed_root_values, reanalyzed_roots_sampled_actions,
+            ) = self._search_sampled_reanalyzed_roots_in_chunks(
+                model=model,
+                latent_state_roots=latent_state_roots,
+                legal_actions=legal_actions,
+                noises=noises,
+                reward_pool=reward_pool,
+                policy_logits_pool=policy_logits_pool,
+                to_play=to_play,
+                root_timesteps=root_timesteps,
+                root_token_contexts=root_token_contexts,
+            )
+
+        num_steps = self._cfg.num_unroll_steps + 1
+        targets = np.zeros(
+            (game_segment_batch_size, num_steps, self._cfg.model.num_of_sampled_actions), dtype=np.float32
+        )
+        for row, (start, cached_visits, cached_actions, cached_values) in enumerate(
+            zip(pos_in_game_segment_list, child_visits, root_sampled_actions, root_values)
+        ):
+            for step in range(num_steps):
+                root_index = row * num_steps + step
+                index = start + step
+                if not policy_mask[root_index] or index >= len(cached_actions):
+                    continue
+                visits = roots_distributions[root_index]
+                total_visits = sum(visits) if visits is not None else 0
+                if total_visits > 0:
+                    refreshed_actions = np.asarray(reanalyzed_roots_sampled_actions[root_index])
+                    if len(refreshed_actions) != len(visits):
+                        raise ValueError('Reanalyzed action ids must align with visit counts.')
+                    cached_visits[index] = [count / total_visits for count in visits]
+                    cached_actions[index] = refreshed_actions
+                    cached_values[index] = reanalyzed_root_values[root_index]
                 else:
-                    MCTSPtree(self._cfg).search(roots, model, latent_state_roots, to_play)
-                roots_distributions = roots.get_distributions()
-                reanalyzed_root_values = roots.get_values()
-                reanalyzed_roots_sampled_actions = roots.get_sampled_actions()
+                    refreshed_actions = cached_actions[index]
+                if not self._cfg.model.continuous_action_space:
+                    refreshed_actions = self._pad_discrete_sampled_actions(refreshed_actions)
+                batch_sampled_actions[row, step] = refreshed_actions
+                policy = cached_visits[index]
+                targets[row, step, :len(policy)] = policy
 
-            roots_legal_actions_list = legal_actions
-
-            # ==============================================================
-            # fix reanalyze in suz:
-            # use the latest root_sampled_actions after the reanalyze process,
-            # because the batch_target_policies_re is corresponding to the latest root_sampled_actions
-            # ==============================================================
-            try:
-                reanalyzed_root_sampled_actions = np.array([action.value for action in reanalyzed_roots_sampled_actions])
-            except Exception:
-                reanalyzed_root_sampled_actions = np.array([action for action in reanalyzed_roots_sampled_actions])
-            root_sampled_actions = reanalyzed_root_sampled_actions
-
-            policy_index = 0
-            for state_index, child_visit, root_sampled_action, root_value in zip(pos_in_game_segment_list, child_visits, root_sampled_actions, root_values):
-                target_policies = []
-                for current_index in range(state_index, state_index + self._cfg.num_unroll_steps + 1):
-                    distributions = roots_distributions[policy_index]
-                    searched_value = reanalyzed_root_values[policy_index]
-                    reanalyzed_root_sampled_action = reanalyzed_root_sampled_actions[policy_index]
-                    # ==============================================================
-                    # sampled related core code
-                    # ==============================================================
-                    if policy_mask[policy_index] == 0:
-                        # NOTE: the invalid padding target policy, O is to make sure the corresponding cross_entropy_loss=0
-                        target_policies.append([0 for _ in range(self._cfg.model.num_of_sampled_actions)])
-                    else:
-                        if distributions is None:
-                            # if at some obs, the legal_action is None, then add the fake target_policy
-                            target_policies.append(
-                                list(
-                                    np.ones(self._cfg.model.num_of_sampled_actions) /
-                                    self._cfg.model.num_of_sampled_actions
-                                )
-                            )
-                        else:
-                            # Update the data in game segment:
-                            # after the reanalyze search, new target policies and root values are obtained
-                            # the target policies and root values are stored in the game segment, specifically, ``child_visit_segment`` and ``root_value_segment``
-                            # we replace the data at the corresponding location with the latest search results to keep the most up-to-date targets
-                            # If continuous action space, we also need update the root_sampled_actions
-                            sim_num = sum(distributions)
-                            child_visit[current_index] = [visit_count/sim_num for visit_count in distributions]
-                            try:
-                                root_sampled_action[current_index] = reanalyzed_root_sampled_action
-                            except Exception as e:
-                                print(e, 'length of root_sampled_action is <batch_size>*<self._cfg.num_unroll_steps>')
-                            root_value[current_index] = searched_value
-                            
-                            if self._cfg.action_type == 'fixed_action_space':
-                                sum_visits = sum(distributions)
-                                policy = [visit_count / sum_visits for visit_count in distributions]
-                                target_policies.append(policy)
-                            else:
-                                # for two_player board games
-                                policy_tmp = [0 for _ in range(self._cfg.model.num_of_sampled_actions)]
-                                # to make sure target_policies have the same dimension
-                                sum_visits = sum(distributions)
-                                policy = [visit_count / sum_visits for visit_count in distributions]
-                                for index, legal_action in enumerate(roots_legal_actions_list[policy_index]):
-                                    policy_tmp[legal_action] = policy[index]
-                                target_policies.append(policy_tmp)
-
-                    policy_index += 1
-
-                batch_target_policies_re.append(target_policies)
-
-        batch_target_policies_re = np.array(batch_target_policies_re)
-
-        return batch_target_policies_re, root_sampled_actions
+        return targets
 
     def _search_sampled_reanalyzed_roots_in_chunks(
             self, model, latent_state_roots, legal_actions, noises, reward_pool,

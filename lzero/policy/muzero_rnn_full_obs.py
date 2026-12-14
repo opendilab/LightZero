@@ -1,4 +1,5 @@
 import copy
+from contextlib import nullcontext
 from typing import List, Dict, Tuple, Union, Optional
 
 import numpy as np
@@ -8,7 +9,7 @@ from ding.utils import POLICY_REGISTRY
 from torch.nn import L1Loss
 
 from lzero.mcts import MuZeroRNNFullObsMCTSCtree as MCTSCtree
-from lzero.model.utils import cal_dormant_ratio
+from lzero.model.utils import capture_dormant_ratio
 from lzero.policy import scalar_transform, cross_entropy_loss, phi_transform, \
     select_action, to_torch_float_tensor, ez_network_output_unpack, \
     mz_rnn_fullobs_network_output_unpack, negative_cosine_similarity, \
@@ -97,6 +98,7 @@ class MuZeroRNNFullObsPolicy(MuZeroPolicy):
         eval_offline=False,
         # (bool) Whether to calculate the dormant ratio.
         cal_dormant_ratio=False,
+        dormant_threshold=1e-2,
         # (bool) Whether to analyze simulation normalization.
         analysis_sim_norm=False,
         # (bool) Whether to analyze dormant ratio.
@@ -284,16 +286,19 @@ class MuZeroRNNFullObsPolicy(MuZeroPolicy):
         # ==============================================================
         # the core initial_inference in muzero_rnn_full_obs policy.
         # ==============================================================
-        network_output = self._learn_model.initial_inference(obs_batch)
+        encoder_diagnostics = (
+            capture_dormant_ratio(self._learn_model.representation_network, self._cfg.dormant_threshold)
+            if self._cfg.cal_dormant_ratio else nullcontext()
+        )
+        with encoder_diagnostics as encoder_ratios:
+            network_output = self._learn_model.initial_inference(obs_batch)
+        if encoder_ratios is not None:
+            self.dormant_ratio_encoder = encoder_ratios['global']
         # reward shape: (batch_size, 10), the ``reward`` at the first step is zero padding.
         current_latent_state, reward, world_model_latent_history, value, policy_logits = ez_network_output_unpack(
             network_output)
 
         # ========= logging for analysis =========
-        if self._cfg.cal_dormant_ratio:
-            # calculate dormant ratio of encoder
-            self.dormant_ratio_encoder = cal_dormant_ratio(self._learn_model.representation_network, obs_batch.detach(),
-                                                           percentage=self._cfg.dormant_threshold)
         # calculate the L2 norm of latent state
         self.latent_state_l2_norms = torch.norm(current_latent_state.view(current_latent_state.shape[0], -1), p=2,
                                                 dim=1).mean()
@@ -356,36 +361,20 @@ class MuZeroRNNFullObsPolicy(MuZeroPolicy):
             next_obs_batch = obs_target_batch[:, beg_index:end_index]
             next_latent_state = to_tensor(self._learn_model._representation(next_obs_batch))
 
-            network_output = self._learn_model.recurrent_inference(
-                current_latent_state, world_model_latent_history, action_batch[:, step_k], next_latent_state
+            dynamics_diagnostics = (
+                capture_dormant_ratio(self._learn_model.dynamics_network, self._cfg.dormant_threshold)
+                if step_k == self._cfg.num_unroll_steps - 1 and self._cfg.cal_dormant_ratio else nullcontext()
             )
+            with dynamics_diagnostics as dynamics_ratios:
+                network_output = self._learn_model.recurrent_inference(
+                    current_latent_state, world_model_latent_history, action_batch[:, step_k], next_latent_state
+                )
+            if dynamics_ratios is not None:
+                self.dormant_ratio_dynamics = dynamics_ratios['global']
             predict_next_latent_state, _, reward, world_model_latent_history, value, policy_logits = mz_rnn_fullobs_network_output_unpack(
                 network_output
             )
 
-            # ========= logging for analysis ===============
-            if step_k == self._cfg.num_unroll_steps - 1 and self._cfg.cal_dormant_ratio:
-                # calculate dormant ratio of encoder
-                action_tmp = action_batch[:, step_k]
-                if len(action_tmp.shape) == 1:
-                    action = action.unsqueeze(-1)
-                # transform action to one-hot encoding.
-                # action_one_hot shape: (batch_size, action_space_size), e.g., (8, 4)
-                action_one_hot = torch.zeros(action_tmp.shape[0], policy_logits.shape[-1], device=action_tmp.device)
-                # transform action to torch.int64
-                action_tmp = action_tmp.long()
-                action_one_hot.scatter_(1, action_tmp, 1)
-                action_encoding_tmp = action_one_hot.unsqueeze(-1).unsqueeze(-1)
-                action_encoding = action_encoding_tmp.expand(
-                    current_latent_state.shape[0], policy_logits.shape[-1], current_latent_state.shape[2],
-                    current_latent_state.shape[3]
-                )
-                state_action_encoding = torch.cat((current_latent_state, action_encoding), dim=1)
-                self.dormant_ratio_dynamics = cal_dormant_ratio(self._learn_model.dynamics_network,
-                                                                [state_action_encoding.detach(),
-                                                                 world_model_latent_history, next_latent_state],
-                                                                percentage=self._cfg.dormant_threshold)
-            # ========= logging for analysis ===============
 
             # === very important ====
             current_latent_state = next_latent_state
