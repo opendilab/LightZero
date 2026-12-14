@@ -8,11 +8,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 from threading import Lock
-from typing import Callable, Dict, Optional, Tuple
+from typing import Dict, Optional
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from .checkpoint_player import CHECKPOINT_ALGORITHMS, CheckpointPlayer
+from zoo.board_games.training import CHECKPOINT_ALGORITHMS, GAME_SPECS, make_game_env
+
+from .checkpoint_player import CheckpointPlayer
 
 _BUILTINS = {'random': '随机', 'easy': '初级', 'medium': '中级', 'hard': '高级'}
 _STATIC = {
@@ -21,6 +23,7 @@ _STATIC = {
     '/board.js': ('board.js', 'text/javascript; charset=utf-8'),
 }
 _MAX_GAMES = 8
+_CHESS_PIECES = Path(__file__).parents[1] / 'chess' / 'envs' / 'img'
 
 
 class GameError(ValueError):
@@ -30,43 +33,25 @@ class GameError(ValueError):
 
 
 @dataclass(frozen=True)
-class GameSpec:
-    key: str
-    title: str
-    colors: Tuple[str, str]
-    make_env: Callable
-    port: int
-    pieces: Optional[Path] = None
-
-    def side(self, player: int) -> str:
-        return 'draw' if player == -1 else self.colors[player - 1]
-
-
-@dataclass(frozen=True)
 class Checkpoint:
     algorithm: str
     path: Path
 
-    @property
-    def label(self) -> str:
-        directory = self.path.parent.parent if self.path.parent.name == 'ckpt' else self.path.parent
-        return f'{self.algorithm} · {directory.name}/{self.path.name}'
-
 
 class Game:
     def __init__(
-        self, spec: GameSpec, opponent: str, side: str, seed: int, model: Optional[CheckpointPlayer], slot: int,
+        self, game: str, opponent: str, side: str, seed: int, model: Optional[CheckpointPlayer], slot: int,
     ) -> None:
-        self.spec = spec
+        self.spec = GAME_SPECS[game]
         self.opponent, self.side = opponent, side
         self.slot, self.model = slot, model
         self.history = []
-        self.env = spec.make_env(dict(bot_difficulty=opponent if model is None else 'random'))
+        self.env = make_game_env(game, dict(bot_difficulty=opponent if model is None else 'random'))
         self.env.seed(seed)
         self.observation = self.env.reset()
         if model is not None:
             model.reset(slot)
-        if side == spec.colors[1]:
+        if side == self.spec.colors[1]:
             self._opponent_move()
 
     def _step(self, action: int) -> None:
@@ -117,8 +102,9 @@ class Game:
 
 
 class Games:
-    def __init__(self, spec: GameSpec, checkpoints: Dict[str, Checkpoint], simulations: int, device: str) -> None:
-        self.spec = spec
+    def __init__(self, game: str, checkpoints: Dict[str, Checkpoint], simulations: int, device: str) -> None:
+        self.game = game
+        self.spec = GAME_SPECS[game]
         self.checkpoints = checkpoints
         self.simulations, self.device = simulations, device
         self.models: Dict[str, CheckpointPlayer] = {}
@@ -127,12 +113,15 @@ class Games:
 
     def options(self) -> dict:
         return dict(
-            game=self.spec.key,
+            game=self.game,
             title=self.spec.title,
             colors=self.spec.colors,
-            piece_images=self.spec.pieces is not None,
+            piece_images=self.game == 'chess',
             bots=[dict(id=key, label=label) for key, label in _BUILTINS.items()],
-            checkpoints=[dict(id=key, label=spec.label) for key, spec in self.checkpoints.items()],
+            checkpoints=[
+                dict(id=key, label=f'{checkpoint.algorithm} #{index}')
+                for index, (key, checkpoint) in enumerate(self.checkpoints.items(), start=1)
+            ],
         )
 
     def create(self, data: dict) -> dict:
@@ -145,9 +134,9 @@ class Games:
         with self.lock:
             model = self.models.get(opponent)
             if model is None and opponent in self.checkpoints:
-                spec = self.checkpoints[opponent]
+                checkpoint = self.checkpoints[opponent]
                 model = CheckpointPlayer(
-                    spec.algorithm, spec.path, slots=_MAX_GAMES, game=self.spec.key,
+                    checkpoint.algorithm, checkpoint.path, slots=_MAX_GAMES, game=self.game,
                     simulations=self.simulations, device=self.device,
                 )
                 self.models[opponent] = model
@@ -155,7 +144,7 @@ class Games:
                 self.games.popitem(last=False)
             occupied = {game.slot for game in self.games.values()}
             slot = next(index for index in range(_MAX_GAMES) if index not in occupied)
-            game = Game(self.spec, opponent, side, seed, model, slot)
+            game = Game(self.game, opponent, side, seed, model, slot)
             game_id = uuid4().hex
             self.games[game_id] = game
             return game.snapshot(game_id)
@@ -177,11 +166,11 @@ class Games:
 def _handler(games: Games):
     web_dir = Path(__file__).with_name('web')
     static = {route: (web_dir / name, mime) for route, (name, mime) in _STATIC.items()}
-    if games.spec.pieces is not None:
+    if games.game == 'chess':
         for piece in ('pawn', 'knight', 'bishop', 'rook', 'queen', 'king'):
             for color in ('white', 'black'):
                 name = f'{piece}_{color}.png'
-                static[f'/pieces/{name}'] = (games.spec.pieces / name, 'image/png')
+                static[f'/pieces/{name}'] = (_CHESS_PIECES / name, 'image/png')
 
     class Handler(BaseHTTPRequestHandler):
         def _send(self, status: HTTPStatus, mime: str, data: bytes) -> None:
@@ -252,21 +241,27 @@ def _checkpoint(value: str) -> Checkpoint:
     return Checkpoint(algorithm, path)
 
 
-def main(spec: GameSpec, *, parents=()) -> None:
-    parser = argparse.ArgumentParser(description=__doc__, parents=list(parents))
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('game', choices=GAME_SPECS)
     parser.add_argument('--host', default='127.0.0.1')
-    parser.add_argument('--port', type=int, default=spec.port)
+    parser.add_argument('--port', type=int)
     parser.add_argument('--checkpoint', type=_checkpoint, action='append', default=[], metavar='ALGORITHM=PATH')
     parser.add_argument('--simulations', type=int, default=12)
     parser.add_argument('--device', default='cpu')
     args = parser.parse_args()
     if args.simulations < 1:
         parser.error('--simulations must be positive')
-    checkpoints = {f'model-{index}': spec for index, spec in enumerate(args.checkpoint)}
-    games = Games(spec, checkpoints, args.simulations, args.device)
-    with ThreadingHTTPServer((args.host, args.port), _handler(games)) as server:
-        print(f'LightZero {spec.title} at http://{args.host}:{server.server_port}', flush=True)
+    checkpoints = {f'model-{index}': checkpoint for index, checkpoint in enumerate(args.checkpoint)}
+    games = Games(args.game, checkpoints, args.simulations, args.device)
+    port = args.port if args.port is not None else games.spec.port
+    with ThreadingHTTPServer((args.host, port), _handler(games)) as server:
+        print(f'LightZero {games.spec.title} at http://{args.host}:{server.server_port}', flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             pass
+
+
+if __name__ == '__main__':
+    main()

@@ -1,59 +1,56 @@
-# Board-game opponents in LightZero
+# Board games
 
 [简体中文](README_zh.md)
 
-Play against a seeded CPU opponent, train a policy, or evaluate a checkpoint. The examples share four difficulty settings, from `random` through `easy`, `medium`, and `hard`.
+Run the examples from the repository root after installing LightZero.
 
 ```bash
-pip install -e '.[board_games]'
+python -m pip install -e .
 ```
 
-| Game | Guides | Bot-mode presets | Browser port |
+| Game | CLI argument | Bot-mode algorithms | Browser port |
 | --- | --- | --- | ---: |
-| Xiangqi | [English](chinese_chess/README.md) · [中文](chinese_chess/README_zh.md) | AlphaZero, MuZero, UniZero | 8765 |
-| Chess | [English](chess/README.md) · [中文](chess/README_zh.md) | MuZero, UniZero | 8766 |
-| Go 9×9 and 19×19 | [English](go/README.md) · [中文](go/README_zh.md) | MuZero, UniZero | 8767 and 8768 |
+| [Chinese chess](chinese_chess/README.md) | `chinese_chess` | AlphaZero, MuZero, UniZero | 8765 |
+| [International chess](chess/README.md) | `chess` | MuZero, UniZero | 8766 |
+| [Go 9×9](go/README.md) | `go9` | MuZero, UniZero | 8767 |
+| [Go 19×19](go/README.md) | `go19` | MuZero, UniZero | 8768 |
 
-## Train against a fixed opponent
-
-The agent moves first in bot mode. One environment step includes the agent move and, if play continues, the bot reply. The resulting observation is the next agent decision, with `to_play=-1`. The reward is zero during play and +1, 0, or −1 for a win, draw, or loss. Use `--bot-difficulty` to set the opponent for the whole run. These presets default to `easy`.
+## Play, train and evaluate
 
 ```bash
-python -m zoo.board_games.chinese_chess.entry.train_bot muzero --seed 0
-python -m zoo.board_games.chinese_chess.entry.train_bot unizero --seed 0 \
-    --unizero-history --retain-context-activations --mcts-leaf-batch-size 4 \
-    --num-simulations 25 --eval-simulations 50
+python -m zoo.board_games.entry.play_web go9
+python -m zoo.board_games.entry.train_bot go9 unizero --smoke-test
+python -m zoo.board_games.entry.train_bot go9 unizero --seed 0 --max-env-step 500000
+python -m zoo.board_games.entry.evaluate_bot go9 unizero runs/go9/ckpt/iteration_100.pth.tar \
+    --side black --episodes 24 --seeds 63100 63101 63102 63103 --simulations 50
 ```
 
-- Use `--smoke-test` for a small CPU run that exercises collection, a learner update, and checkpoint writing.
-- For MuZero or UniZero, `--replay-ratio` scales updates with the number of collected decisions. `--prioritized-replay` samples by value prediction error with importance weights.
-- `--unizero-history` enables history-conditioned learning and replay. The two speed options retain context-head activations and batch leaves within each tree. Concurrent search can change visit counts. Pass the same leaf batch size to the evaluator when reproducing a result. [UniZero history and speed options](../../docs/source/tutorials/algos/unizero_mspacman_10m_zh.md)
-- `--init-weights` initializes weights with a fresh optimizer. With Xiangqi MuZero and the UniZero examples, `--checkpoint` also restores the saved iteration and environment-step counters. Use `--resume-buffer-min-transitions` to refill replay before learning resumes.
+Open the localhost URL printed by `play_web`. You can select either side and play a built-in bot at `random`, `easy`, `medium`, or `hard`. Pass `--checkpoint unizero=runs/go9/ckpt/iteration_100.pth.tar` or the equivalent MuZero option to add a model opponent.
 
-## Evaluate a checkpoint
+Bot-mode training defaults to a fixed `easy` opponent. Each step includes the agent move and the bot reply when play continues. The next observation is the agent's turn with `to_play=-1`. Rewards are zero during play and +1, 0, or −1 at game end. The CPU smoke test exercises collection, a learner update and checkpoint writing.
 
-Keep the model configuration JSON beside the checkpoint or one directory above it. The evaluator and browser read it to reconstruct the model.
+Use a checkpoint from the matching game and keep `board_game_model.json` or `xiangqi_model.json` alongside its `ckpt/` directory. Evaluation reports wins, draws, losses and mean return. `--side both` alternates colors. For comparisons, fix the opponent, side, move limit and search budget, and use seeds held out of training and checkpoint selection.
+
+- `--unizero-history` enables history-conditioned learning and replay. `--retain-context-activations` and `--mcts-leaf-batch-size` control the compute and memory trade-off. Use the same leaf batch size in evaluation. [UniZero options](../../docs/source/tutorials/algos/unizero_mspacman_10m_zh.md)
+- `--init-weights` starts with trained weights and a fresh optimizer. Xiangqi MuZero and UniZero can restore training counters with `--checkpoint` and refill replay with `--resume-buffer-min-transitions`.
+
+## Held-out results
+
+The following final checkpoints trained from scratch for about 500k agent decisions with seed 0. Evaluation used the `easy` bot, the training side, 50 simulations per move and 24 games per seed across 63100–63103. UniZero used a leaf batch size of four.
+
+| Game | MuZero W / D / L | UniZero W / D / L |
+| --- | ---: | ---: |
+| Chinese chess | 0 / 0 / 96 | 0 / 0 / 96 |
+| International chess | 0 / 11 / 85 | 0 / 16 / 80 |
+| Go 9×9 | 0 / 0 / 96 | 2 / 0 / 94 |
+| Go 19×19 | 0 / 0 / 96 | — |
+
+## Initialize from bot games
 
 ```bash
-python -m zoo.board_games.go.entry.evaluate_bot unizero /path/to/checkpoint.pth.tar \
-    --board-size 9 --bot-difficulty easy --side black --episodes 24 \
-    --seeds 63100 63101 63102 63103 --simulations 50 --device cuda
-```
-
-This plays 24 complete games per seed and reports wins, draws, losses, and mean return. Choose Red for Xiangqi, White for chess, and Black for Go to match the training side. With `--side both`, games alternate colors and the evaluator reports a breakdown by side. Fix the opponent, move limit, and search budget when comparing results. Use seeds held out of training and checkpoint selection, and compare several online checkpoints to measure whether an improvement persists.
-
-## Optional warm-start from games
-
-Use `--game chinese_chess`, `--game chess`, `--game go9`, or `--game go19` with the shared pretraining entry. The generator alternates the teacher's color.
-
-```bash
-python -m zoo.board_games.entry.pretrain_from_bot --game go9 generate data/go9/teacher.jsonl \
-    --teacher hard --opponent easy --games 800 --seed 11000
+python -m zoo.board_games.entry.pretrain_from_bot --game go9 generate data/go9/teacher.jsonl
 python -m zoo.board_games.entry.pretrain_from_bot --game go9 train \
-    data/go9/teacher.jsonl data/go9/warmup_unizero/checkpoint.pth.tar \
-    --algorithm unizero --device cuda
-python -m zoo.board_games.go.entry.train_bot unizero --board-size 9 --bot-difficulty easy \
-    --init-weights data/go9/warmup_unizero/checkpoint.pth.tar
+    data/go9/teacher.jsonl runs/go9/warmup.pth.tar --algorithm unizero
 ```
 
-Each JSONL row describes a complete game from the standard opening. It contains `actions` in physical move order using LightZero action IDs, `teacher_color` (1 for the first side or −1 for the second), and `outcome` from the teacher's perspective (1, 0, or −1). An optional `teacher_actions` list supplies a policy target for each teacher turn. The actual moves remain the world-model inputs. The loader checks the moves and final result against the game rules. Label warm-start results with their initialization when reporting them.
+Pass the resulting checkpoint to `train_bot --init-weights`. Each JSONL row contains a complete game's `actions` in LightZero action IDs, `teacher_color` (1 for the first side or −1 for the second), and `outcome` from the teacher's perspective. Optional `teacher_actions` supply policy targets at teacher turns. The loader checks moves and outcomes against the rules.

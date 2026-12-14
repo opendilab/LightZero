@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from zoo.board_games.training import BOT_LEVELS, CHECKPOINT_ALGORITHMS, GAMES, make_game_env
+from zoo.board_games.training import BOT_LEVELS, CHECKPOINT_ALGORITHMS, GAME_SPECS, make_game_env
 from .warm_start import warm_start
 
 
@@ -48,12 +48,9 @@ def _generate(args):
     print(f'Teacher W/D/L: {outcomes[1]}/{outcomes[0]}/{outcomes[-1]}')
 
 
-def main(default_game=None):
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    if default_game is None:
-        parser.add_argument('--game', choices=GAMES, required=True)
-    else:
-        parser.set_defaults(game=default_game)
+    parser.add_argument('--game', choices=GAME_SPECS, required=True)
     commands = parser.add_subparsers(dest='command', required=True)
     collect = commands.add_parser('generate')
     collect.add_argument('output', type=Path)

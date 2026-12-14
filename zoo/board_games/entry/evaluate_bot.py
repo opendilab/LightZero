@@ -2,14 +2,16 @@
 
 import argparse
 from collections import Counter
+from functools import partial
 import json
 from pathlib import Path
 from typing import List
 
 import numpy as np
 
-from .checkpoint_player import CHECKPOINT_ALGORITHMS, CheckpointPlayer
-from zoo.board_games.training import BOT_LEVELS
+from zoo.board_games.training import BOT_LEVELS, CHECKPOINT_ALGORITHMS, GAME_SPECS, load_game_config, make_game_env
+
+from .checkpoint_player import CheckpointPlayer
 
 
 def evaluate_seed(
@@ -76,34 +78,43 @@ def summarize(outcomes: List[int]) -> dict:
     )
 
 
-def main(game, env_factory, colors=('red', 'black'), max_plies=500, *, parents=()) -> None:
-    parser = argparse.ArgumentParser(description=__doc__, parents=list(parents))
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('game', choices=GAME_SPECS)
     parser.add_argument('algorithm', choices=CHECKPOINT_ALGORITHMS)
     parser.add_argument('checkpoint', type=Path)
     parser.add_argument('--bot-difficulty', choices=BOT_LEVELS, default='easy')
     parser.add_argument('--seeds', type=int, nargs='+', default=[21_000, 21_001, 21_002])
     parser.add_argument('--episodes', type=int, default=100, help='complete games per seed')
     parser.add_argument('--parallel', type=int, default=8, help='games in one inference batch')
-    parser.add_argument('--side', choices=(*colors, 'both'), default='both')
-    parser.add_argument('--max-plies', type=int, default=max_plies)
+    parser.add_argument('--side', default='both', help='a color for the selected game, or both')
+    parser.add_argument('--max-plies', type=int, help='override the move limit for the selected game')
     parser.add_argument('--simulations', type=int, default=None)
     parser.add_argument('--mcts-leaf-batch-size', type=int, default=1, help='concurrent leaves per UniZero tree')
     parser.add_argument('--device', default='cpu')
     args = parser.parse_args()
-    if min(args.episodes, args.parallel, args.max_plies) < 1 or min(args.seeds) < 0:
+    colors = GAME_SPECS[args.game].colors
+    if args.side not in (*colors, 'both'):
+        parser.error(f'--side must be {colors[0]}, {colors[1]}, or both for {args.game}')
+    max_plies = args.max_plies
+    if max_plies is None:
+        config, _ = load_game_config(args.game, args.algorithm)
+        max_plies = config.env.max_episode_steps
+    if min(args.episodes, args.parallel, max_plies) < 1 or min(args.seeds) < 0:
         parser.error('episodes, parallel and max-plies must be positive. Seeds must be non-negative.')
     if args.mcts_leaf_batch_size < 1 or (args.algorithm != 'unizero' and args.mcts_leaf_batch_size != 1):
         parser.error('set a positive --mcts-leaf-batch-size for UniZero only')
 
     player = CheckpointPlayer(
         args.algorithm, args.checkpoint, slots=min(args.episodes, args.parallel),
-        simulations=args.simulations, mcts_leaf_batch_size=args.mcts_leaf_batch_size, device=args.device, game=game,
+        simulations=args.simulations, mcts_leaf_batch_size=args.mcts_leaf_batch_size, device=args.device, game=args.game,
     )
+    env_factory = partial(make_game_env, args.game)
     outcomes = []
     by_side = {color: [] for color in colors} if args.side == 'both' else {}
     for seed in args.seeds:
         results = evaluate_seed(
-            player, seed, args.episodes, args.parallel, args.bot_difficulty, args.side, args.max_plies,
+            player, seed, args.episodes, args.parallel, args.bot_difficulty, args.side, max_plies,
             env_factory=env_factory, colors=colors,
         )
         outcomes.extend(results)
@@ -120,3 +131,7 @@ def main(game, env_factory, colors=('red', 'black'), max_plies=500, *, parents=(
     if by_side:
         report['by_side'] = {color: summarize(results) for color, results in by_side.items() if results}
     print(json.dumps(report), flush=True)
+
+
+if __name__ == '__main__':
+    main()

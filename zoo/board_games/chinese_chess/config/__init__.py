@@ -3,8 +3,6 @@
 from copy import deepcopy
 from importlib import import_module
 
-from zoo.board_games.training import sync_env_counts
-
 ALGORITHMS = ('alphazero', 'muzero', 'unizero')
 
 

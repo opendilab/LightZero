@@ -10,6 +10,7 @@ from typing import Any, Optional
 from zoo.board_games.training import (
     BOT_LEVELS,
     CHECKPOINT_ALGORITHMS,
+    GAME_SPECS,
     enable_unizero_history,
     load_game_config,
     read_model_metadata,
@@ -28,13 +29,18 @@ def _trainer(algorithm: str):
     }[algorithm]
 
 
-def _parser(algorithms, default_difficulty: Optional[str], parents) -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__, parents=list(parents))
-    parser.add_argument('algo', choices=algorithms)
+def _parser(game: Optional[str], default_difficulty: Optional[str]) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    if game is None:
+        parser.add_argument('game', choices=GAME_SPECS)
+    algorithms = CHECKPOINT_ALGORITHMS
+    if game is None or game == 'chinese_chess':
+        algorithms = ('alphazero', *algorithms)
+    parser.add_argument('algo', choices=algorithms, help='AlphaZero is available for Chinese chess')
     parser.add_argument('--bot-difficulty', choices=BOT_LEVELS, default=default_difficulty)
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--eval-seed', type=int, default=None)
-    parser.add_argument('--max-env-step', type=int, default=None)
+    parser.add_argument('--max-env-step', type=int, default=2_000_000)
     parser.add_argument('--max-train-iter', type=int, default=None)
     parser.add_argument('--num-simulations', type=int, default=None)
     parser.add_argument('--eval-simulations', type=int, default=None, help='override UniZero evaluation simulations')
@@ -78,11 +84,7 @@ def _set_if_not_none(obj: Any, key: str, value: Any) -> None:
         obj[key] = value
 
 
-def main(game: str, default_difficulty: Optional[str] = None, *, parents=()) -> None:
-    algorithms = ('alphazero', *CHECKPOINT_ALGORITHMS) if game == 'chinese_chess' else CHECKPOINT_ALGORITHMS
-    parser = _parser(algorithms, default_difficulty, parents)
-    args = parser.parse_args()
-    resume_muzero = game == 'chinese_chess' and args.algo == 'muzero' and args.checkpoint is not None
+def _validate_options(parser: argparse.ArgumentParser, args: argparse.Namespace, resume_muzero: bool) -> None:
     if args.stop_win_rate is not None and (args.algo == 'alphazero' or not 0 <= args.stop_win_rate <= 1):
         parser.error('--stop-win-rate must be between 0 and 1 for MuZero or UniZero')
     segment_options = (args.eval_simulations, args.eval_interval_envsteps, args.keep_checkpoints)
@@ -123,11 +125,42 @@ def main(game: str, default_difficulty: Optional[str] = None, *, parents=()) -> 
         args.algo == 'alphazero' or not math.isfinite(args.replay_ratio) or args.replay_ratio <= 0
     ):
         parser.error('--replay-ratio must be positive and finite and applies to MuZero and UniZero')
+    if args.init_weights is not None and args.algo == 'alphazero':
+        parser.error('--init-weights applies to MuZero and UniZero')
+
+
+def _configure_smoke_test(config, create_config, algorithm: str, fresh_model: bool) -> None:
+    config.env.update(
+        collector_env_num=1, evaluator_env_num=1, n_evaluator_episode=1,
+        max_episode_steps=12, stop_value=2.0,
+    )
+    policy = config.policy
+    policy.update(cuda=False, n_episode=1, update_per_collect=1, batch_size=4, eval_freq=10_000)
+    if fresh_model:
+        policy.model.update(num_res_blocks=1, num_channels=16)
+    if algorithm == 'alphazero':
+        policy.mcts.num_simulations = 2
+    else:
+        policy.update(
+            num_simulations=2, game_segment_length=6, td_steps=6, num_unroll_steps=2, replay_buffer_size=100,
+        )
+    if algorithm == 'unizero':
+        policy.update(num_segments=1, collect_num_simulations=2, eval_num_simulations=2)
+    create_config.env_manager.type = 'base'
+
+
+def main(game: Optional[str] = None, default_difficulty: Optional[str] = None) -> None:
+    parser = _parser(game, default_difficulty)
+    args = parser.parse_args()
+    game = game or args.game
+    if args.algo == 'alphazero' and game != 'chinese_chess':
+        parser.error('the AlphaZero bot-mode preset is available for Chinese chess')
+    resume_muzero = game == 'chinese_chess' and args.algo == 'muzero' and args.checkpoint is not None
+    _validate_options(parser, args, resume_muzero)
+
     config, create_config = load_game_config(game, args.algo)
     checkpoint = args.checkpoint or args.init_weights
     if args.init_weights is not None:
-        if args.algo == 'alphazero':
-            parser.error('--init-weights applies to MuZero and UniZero')
         config.policy.load_weights_only = True
     if checkpoint is not None:
         checkpoint = checkpoint.expanduser().resolve()
@@ -145,9 +178,15 @@ def main(game: str, default_difficulty: Optional[str] = None, *, parents=()) -> 
         output = output.with_name(f'{output.name}_{stamp}')
     config.exp_name = os.path.relpath(output)
     config.renew_dir = False
-    _set_if_not_none(config.env, 'stop_value', args.stop_value)
-    _set_if_not_none(config.env, 'max_episode_steps', args.max_episode_steps)
-    _set_if_not_none(config.policy, 'update_per_collect', args.update_per_collect)
+    for name in ('stop_value', 'max_episode_steps', 'collector_env_num'):
+        _set_if_not_none(config.env, name, getattr(args, name))
+    for name in (
+        'update_per_collect', 'resume_buffer_min_transitions', 'batch_size', 'game_segment_length',
+        'td_steps', 'learning_rate', 'eval_freq', 'stop_win_rate',
+    ):
+        _set_if_not_none(config.policy, name, getattr(args, name))
+    for name in ('num_res_blocks', 'num_channels'):
+        _set_if_not_none(config.policy.model, name, getattr(args, name))
     if args.replay_ratio is not None:
         config.policy.update_per_collect = None
         config.policy.replay_ratio = args.replay_ratio
@@ -156,23 +195,12 @@ def main(game: str, default_difficulty: Optional[str] = None, *, parents=()) -> 
         config.policy.use_max_priority_for_new_data = True
     if resume_muzero:
         config.policy.resume_training_counters = True
-    _set_if_not_none(config.policy, 'resume_buffer_min_transitions', args.resume_buffer_min_transitions)
-    _set_if_not_none(config.policy, 'batch_size', args.batch_size)
-    _set_if_not_none(config.policy, 'game_segment_length', args.game_segment_length)
-    _set_if_not_none(config.policy, 'td_steps', args.td_steps)
-    _set_if_not_none(config.policy, 'learning_rate', args.learning_rate)
-    _set_if_not_none(config.policy, 'eval_freq', args.eval_freq)
-    _set_if_not_none(config.policy, 'stop_win_rate', args.stop_win_rate)
-    _set_if_not_none(config.policy.model, 'num_res_blocks', args.num_res_blocks)
-    _set_if_not_none(config.policy.model, 'num_channels', args.num_channels)
 
     if args.num_simulations is not None:
         if args.algo == 'alphazero':
             config.policy.mcts.num_simulations = args.num_simulations
         else:
             config.policy.num_simulations = args.num_simulations
-    if args.collector_env_num is not None:
-        config.env.collector_env_num = args.collector_env_num
     if args.evaluator_env_num is not None:
         config.env.evaluator_env_num = args.evaluator_env_num
         config.env.n_evaluator_episode = args.evaluator_env_num
@@ -194,43 +222,13 @@ def main(game: str, default_difficulty: Optional[str] = None, *, parents=()) -> 
     config.policy.cuda = not args.cpu and torch.cuda.is_available()
 
     max_env_step = args.max_env_step
-    if max_env_step is None:
-        max_env_step = int(2e6)
-
     if args.smoke_test:
-        config.env.collector_env_num = 1
-        config.env.evaluator_env_num = 1
-        config.env.n_evaluator_episode = 1
-        config.env.max_episode_steps = 12
-        config.env.stop_value = 2.0
-        config.policy.collector_env_num = 1
-        config.policy.evaluator_env_num = 1
-        config.policy.n_episode = 1
-        config.policy.update_per_collect = 1
-        config.policy.batch_size = 4
-        config.policy.eval_freq = 10000
-        if checkpoint is None:
-            config.policy.model.num_res_blocks = 1
-            config.policy.model.num_channels = 16
-        config.policy.cuda = False
-        if args.algo == 'alphazero':
-            config.policy.mcts.num_simulations = 2
-        else:
-            config.policy.num_simulations = 2
-            config.policy.game_segment_length = 6
-            config.policy.td_steps = 6
-            config.policy.num_unroll_steps = 2
-            config.policy.replay_buffer_size = 100
-        create_config.env_manager.type = 'base'
+        _configure_smoke_test(config, create_config, args.algo, fresh_model=checkpoint is None)
         max_env_step = 1
 
     sync_env_counts(config)
     if args.algo == 'unizero':
         config.policy.model.world_model_cfg.device = 'cuda' if config.policy.cuda else 'cpu'
-        if args.smoke_test:
-            config.policy.num_segments = 1
-            config.policy.collect_num_simulations = 2
-            config.policy.eval_num_simulations = 2
         if args.unizero_history:
             enable_unizero_history(config.policy)
         if args.retain_context_activations:
@@ -251,3 +249,7 @@ def main(game: str, default_difficulty: Optional[str] = None, *, parents=()) -> 
     )
     _trainer(args.algo)([config, create_config], **train_args)
     print(f'{label}_TRAIN_FINISHED algo={args.algo} exp_name={config.exp_name}', flush=True)
+
+
+if __name__ == '__main__':
+    main()

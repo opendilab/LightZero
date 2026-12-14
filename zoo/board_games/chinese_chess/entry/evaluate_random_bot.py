@@ -6,8 +6,9 @@ from pathlib import Path
 import numpy as np
 
 from zoo.board_games.chinese_chess.config import load_config
-from zoo.board_games.chinese_chess.entry.checkpoint_player import CheckpointPlayer
-from zoo.board_games.chinese_chess.entry.evaluate_bot import evaluate_seed
+from zoo.board_games.chinese_chess.envs.chinese_chess_env import ChineseChessEnv
+from zoo.board_games.entry.checkpoint_player import CheckpointPlayer
+from zoo.board_games.entry.evaluate_bot import evaluate_seed
 
 
 def _evaluate_alphazero(args):
@@ -56,7 +57,9 @@ def main() -> None:
         )
         all_returns = []
         for seed in args.seeds:
-            all_returns.extend(evaluate_seed(player, seed, args.episodes, parallel, 'random', side='red'))
+            all_returns.extend(evaluate_seed(
+                player, seed, args.episodes, parallel, 'random', side='red', env_factory=ChineseChessEnv,
+            ))
 
     returns = np.asarray(all_returns, dtype=np.float32)
     print(

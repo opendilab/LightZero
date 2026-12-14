@@ -15,4 +15,6 @@ openai
 nltk
 pyecharts
 numba
-simple_parsing # for Jericho env
+chess>=1.10,<2
+pettingzoo==1.24.3
+pygame>=2.5,<3

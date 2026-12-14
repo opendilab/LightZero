@@ -3,8 +3,8 @@
 import argparse
 from pathlib import Path
 
-from zoo.board_games.chinese_chess.entry.checkpoint_player import CheckpointPlayer
 from zoo.board_games.chinese_chess.envs.chinese_chess_env import ChineseChessEnv
+from zoo.board_games.entry.checkpoint_player import CheckpointPlayer
 
 
 def main() -> None:

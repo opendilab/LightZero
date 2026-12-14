@@ -1,16 +1,37 @@
-"""Configuration shared by the MuZero and UniZero board-game examples."""
+"""Shared board-game settings for training, evaluation and browser play."""
 
+from dataclasses import dataclass
 from importlib import import_module
 import json
+from typing import Tuple
 
 from easydict import EasyDict
 
 CHECKPOINT_ALGORITHMS = ('muzero', 'unizero')
 BOT_LEVELS = ('random', 'easy', 'medium', 'hard')
-GAMES = ('chinese_chess', 'chess', 'go9', 'go19')
+
+
+@dataclass(frozen=True)
+class GameSpec:
+    title: str
+    colors: Tuple[str, str]
+    port: int
+
+    def side(self, player: int) -> str:
+        return 'draw' if player == -1 else self.colors[player - 1]
+
+
+GAME_SPECS = {
+    'chinese_chess': GameSpec('中国象棋', ('red', 'black'), 8765),
+    'chess': GameSpec('国际象棋', ('white', 'black'), 8766),
+    'go9': GameSpec('围棋 9×9', ('black', 'white'), 8767),
+    'go19': GameSpec('围棋 19×19', ('black', 'white'), 8768),
+}
 
 
 def load_game_config(game, algorithm):
+    if game not in GAME_SPECS:
+        raise ValueError(f'unsupported board game: {game!r}')
     if game in ('go9', 'go19'):
         from zoo.board_games.go.config import load_config
 
