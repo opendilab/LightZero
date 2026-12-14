@@ -19,15 +19,16 @@ python -m pip install -e .
 
 ```bash
 python -m zoo.board_games.entry.play_web go9
-python -m zoo.board_games.entry.train_bot go9 unizero --smoke-test
-python -m zoo.board_games.entry.train_bot go9 unizero --seed 0 --max-env-step 500000
-python -m zoo.board_games.entry.evaluate_bot go9 unizero runs/go9/ckpt/iteration_100.pth.tar \
-    --side black --episodes 24 --seeds 63100 63101 63102 63103 --simulations 50
+python -m zoo.board_games.entry.train_bot go9 unizero --smoke-test --exp-name runs/go9-smoke
+python -m zoo.board_games.entry.evaluate_bot go9 unizero runs/go9-smoke/ckpt/iteration_1.pth.tar \
+    --side black --episodes 2 --seeds 63100 --simulations 2 --max-plies 12
 ```
 
-Open the localhost URL printed by `play_web`. You can select either side and play a built-in bot at `random`, `easy`, `medium`, or `hard`. Pass `--checkpoint unizero=runs/go9/ckpt/iteration_100.pth.tar` or the equivalent MuZero option to add a model opponent.
+Open the localhost URL printed by `play_web`. You can select either side and play a built-in bot at `random`, `easy`, `medium`, or `hard`. Pass `--checkpoint unizero=runs/go9-smoke/ckpt/iteration_1.pth.tar` or the equivalent MuZero option to add a model opponent.
 
 Bot-mode training defaults to a fixed `easy` opponent. Each step includes the agent move and the bot reply when play continues. The next observation is the agent's turn with `to_play=-1`. Rewards are zero during play and +1, 0, or −1 at game end. The CPU smoke test exercises collection, a learner update and checkpoint writing.
+
+For longer training, run `train_bot go9 unizero --seed 0 --max-env-step 500000`.
 
 Use a checkpoint from the matching game and keep `board_game_model.json` or `xiangqi_model.json` alongside its `ckpt/` directory. Evaluation reports wins, draws, losses and mean return. `--side both` alternates colors. For comparisons, fix the opponent, side, move limit and search budget, and use seeds held out of training and checkpoint selection.
 
@@ -50,7 +51,7 @@ The following final checkpoints trained from scratch for about 500k agent decisi
 ```bash
 python -m zoo.board_games.entry.pretrain_from_bot --game go9 generate data/go9/teacher.jsonl
 python -m zoo.board_games.entry.pretrain_from_bot --game go9 train \
-    data/go9/teacher.jsonl runs/go9/warmup.pth.tar --algorithm unizero
+    data/go9/teacher.jsonl runs/go9-warmup/model.pth.tar --algorithm unizero
 ```
 
 Pass the resulting checkpoint to `train_bot --init-weights`. Each JSONL row contains a complete game's `actions` in LightZero action IDs, `teacher_color` (1 for the first side or −1 for the second), and `outcome` from the teacher's perspective. Optional `teacher_actions` supply policy targets at teacher turns. The loader checks moves and outcomes against the rules.

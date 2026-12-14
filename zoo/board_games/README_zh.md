@@ -19,15 +19,16 @@ python -m pip install -e .
 
 ```bash
 python -m zoo.board_games.entry.play_web go9
-python -m zoo.board_games.entry.train_bot go9 unizero --smoke-test
-python -m zoo.board_games.entry.train_bot go9 unizero --seed 0 --max-env-step 500000
-python -m zoo.board_games.entry.evaluate_bot go9 unizero runs/go9/ckpt/iteration_100.pth.tar \
-    --side black --episodes 24 --seeds 63100 63101 63102 63103 --simulations 50
+python -m zoo.board_games.entry.train_bot go9 unizero --smoke-test --exp-name runs/go9-smoke
+python -m zoo.board_games.entry.evaluate_bot go9 unizero runs/go9-smoke/ckpt/iteration_1.pth.tar \
+    --side black --episodes 2 --seeds 63100 --simulations 2 --max-plies 12
 ```
 
-打开 `play_web` 打印的本地网址，选择执棋方和 `random`、`easy`、`medium` 或 `hard` 难度。传入 `--checkpoint unizero=runs/go9/ckpt/iteration_100.pth.tar` 或相应的 MuZero 权重即可添加模型对手。
+打开 `play_web` 打印的本地网址，选择执棋方和 `random`、`easy`、`medium` 或 `hard` 难度。传入 `--checkpoint unizero=runs/go9-smoke/ckpt/iteration_1.pth.tar` 或相应的 MuZero 权重即可添加模型对手。
 
 训练默认对战固定的 `easy` Bot。每个环境步执行智能体着法，若对局继续则执行 Bot 的应手。下一帧是智能体的决策状态，`to_play=-1`。中间奖励为 0，终局胜、和、负分别为 +1、0、−1。CPU 试跑会执行采集、更新和保存权重。
+
+长训可使用 `train_bot go9 unizero --seed 0 --max-env-step 500000`。
 
 评估使用对应棋种的权重，并将 `board_game_model.json` 或 `xiangqi_model.json` 保留在 `ckpt/` 的同级目录。结果包含胜、和、负和平均回报。用 `--side both` 交替执棋。对比时固定对手、执棋方、着法上限和搜索预算，评估种子独立于训练和权重筛选。
 
@@ -50,7 +51,7 @@ python -m zoo.board_games.entry.evaluate_bot go9 unizero runs/go9/ckpt/iteration
 ```bash
 python -m zoo.board_games.entry.pretrain_from_bot --game go9 generate data/go9/teacher.jsonl
 python -m zoo.board_games.entry.pretrain_from_bot --game go9 train \
-    data/go9/teacher.jsonl runs/go9/warmup.pth.tar --algorithm unizero
+    data/go9/teacher.jsonl runs/go9-warmup/model.pth.tar --algorithm unizero
 ```
 
 训练时用 `train_bot --init-weights` 加载所得权重。每行 JSONL 包含一局完整棋谱的 LightZero 动作 ID `actions`、教师执棋方 `teacher_color`（先手为 1，后手为 −1）及教师视角的结果 `outcome`。可选字段 `teacher_actions` 提供教师回合的策略目标。加载器按棋规验证着法和终局结果。

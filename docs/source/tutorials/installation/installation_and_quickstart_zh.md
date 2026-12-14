@@ -88,7 +88,7 @@ python3 -u zoo/board_games/tictactoe/config/tictactoe_muzero_bot_mode_config.py
 在仓库根目录运行 MuZero 示例，对手为固定的随机策略。同一个入口也接受 `alphazero`。
 
 ```bash
-python -m zoo.board_games.chinese_chess.entry.train_random_bot muzero --max-env-step 10000 --cpu
+python -m zoo.board_games.entry.train_bot chinese_chess muzero --bot-difficulty random --max-env-step 10000 --cpu
 ```
 
 训练参数与模型评估命令见[中国象棋说明](https://github.com/opendilab/LightZero/blob/main/zoo/board_games/chinese_chess/README_zh.md)。
