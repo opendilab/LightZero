@@ -210,6 +210,8 @@ class Game2048Env(gym.Env):
                     self.add_random_2_4_tile()
 
         self.episode_return = 0
+        # The max tile bonus of the reward is tracked per episode.
+        self.max_tile_num = 0
         self._final_eval_reward = 0.0
         self.should_done = False
         # Create a mask for legal actions
