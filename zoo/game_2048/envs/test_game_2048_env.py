@@ -180,3 +180,22 @@ class TestGame2048:
         ])
         np.testing.assert_array_equal(self.env.board, expected_board_left,
                                       "Board state after 'left' action is incorrect")
+
+    # Test that the max-tile bonus of the 'merged_tiles_plus_log_max_tile_num' reward is tracked per episode.
+    # The same transition must yield the same reward in every episode.
+    def test_max_tile_bonus_is_reset_between_episodes(self):
+        self.env.reward_type = 'merged_tiles_plus_log_max_tile_num'
+        init_board = np.array([
+            [2, 2, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0]
+        ])
+        # Moving left merges one pair of tiles (+1) and raises the max tile to 4 (+0.1 * log2(4)).
+        expected_reward = 1 + 0.1 * np.log2(4)
+
+        for episode in range(2):
+            self.env.reset(init_board=init_board, add_random_tile_flag=False)
+            obs, reward, done, info = self.env.step(3)
+            assert float(reward) == pytest.approx(expected_reward), \
+                f"Unexpected reward {float(reward)} in episode {episode}"
