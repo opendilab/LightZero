@@ -94,7 +94,9 @@ def normalize_advantages(advantages: Iterable[np.ndarray], eps: float = 1e-8) ->
     flat = np.concatenate([array.reshape(-1) for array in arrays])
     if flat.size == 0:
         return arrays, 0.0, 1.0
-    mean = float(flat.mean())
-    std = float(flat.std())
+    # A rounded float32 mean can give even a constant rollout a nonzero standard deviation.
+    mean = float(flat.mean(dtype=np.float64))
+    std = float(flat.std(dtype=np.float64))
     scale = max(std, eps)
-    return [((array - mean) / scale).astype(np.float32) for array in arrays], mean, std
+    normalized = [(np.subtract(array, mean, dtype=np.float64) / scale).astype(np.float32) for array in arrays]
+    return normalized, mean, std
