@@ -30,6 +30,18 @@ def test_advantages_are_normalized_across_the_whole_rollout():
     np.testing.assert_allclose(flattened.std(), 1.0, atol=1e-6)
 
 
+def test_constant_advantages_normalize_to_zero_across_the_whole_rollout():
+    advantages = np.full(3, 0.9, dtype=np.float32)
+    for rollout in ([advantages], np.split(advantages, 3)):
+        normalized, mean, std = normalize_advantages(rollout)
+        assert len(normalized) == len(rollout)
+        for result, original in zip(normalized, rollout):
+            assert result.dtype == np.float32
+            np.testing.assert_array_equal(result, np.zeros_like(original))
+        assert mean == float(advantages[0])
+        assert std == 0.0
+
+
 def test_ppo_ratio_starts_at_one_for_behavior_logits_and_respects_action_mask():
     logits = torch.tensor([[[1.0, 0.0, 100.0], [0.2, 0.8, -50.0]]])
     action_mask = torch.tensor([[[True, True, False], [True, True, False]]])
@@ -65,7 +77,7 @@ def _segment(episode_id, reward, value, log_prob):
     )
 
 
-def test_collector_gae_keeps_interleaved_episode_segments_aligned():
+def _ppo_collector():
     collector = MuZeroCollector.__new__(MuZeroCollector)
     collector.policy_improvement = 'ppo'
     collector.ppo_gamma = 1.0
@@ -74,7 +86,25 @@ def test_collector_gae_keeps_interleaved_episode_segments_aligned():
     collector.policy_config = EasyDict(num_unroll_steps=2)
     collector._logger = SimpleNamespace(info=lambda *args, **kwargs: None)
     collector._end_flag = True
+    return collector
 
+
+def test_collector_centers_padded_advantages_like_valid_transitions():
+    collector = _ppo_collector()
+    collector.ppo_gae_lambda = 0.0
+    # The mean of adjacent float32 values is not representable in float32.
+    first = _segment(0, reward=1.0, value=0.0, log_prob=-0.1)
+    last = _segment(0, reward=1.0 + np.finfo(np.float32).eps, value=0.0, log_prob=-0.2)
+    collector.game_segment_pool = deque([(first, None, False), (last, None, True)])
+
+    collector._finalize_ppo_rollout()
+
+    np.testing.assert_array_equal(first.advantage_segment, [-1.0, 1.0])
+    np.testing.assert_array_equal(last.advantage_segment, [1.0])
+
+
+def test_collector_gae_keeps_interleaved_episode_segments_aligned():
+    collector = _ppo_collector()
     episode_zero_first = _segment(0, reward=1.0, value=0.0, log_prob=-0.1)
     episode_one = _segment(1, reward=10.0, value=0.0, log_prob=-0.2)
     episode_zero_last = _segment(0, reward=1.0, value=0.0, log_prob=-0.3)

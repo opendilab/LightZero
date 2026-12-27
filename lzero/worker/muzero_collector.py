@@ -242,7 +242,8 @@ class MuZeroCollector(ISerialCollector):
             valid_normalized = normalized_by_pool[pool_index]
             padded_raw = raw_by_pool[pool_index]
             if len(padded_raw) > len(valid_normalized):
-                tail = (padded_raw[len(valid_normalized):] - advantage_mean) / max(advantage_std, 1e-8)
+                tail = np.subtract(padded_raw[len(valid_normalized):], advantage_mean, dtype=np.float64)
+                tail /= max(advantage_std, 1e-8)
                 normalized = np.concatenate((valid_normalized, tail.astype(np.float32)))
             else:
                 normalized = valid_normalized
