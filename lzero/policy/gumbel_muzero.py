@@ -356,13 +356,15 @@ class GumbelMuZeroPolicy(MuZeroPolicy):
         # The core difference between GumbelMuZero and MuZero
         # ==============================================================
         # In Gumbel MuZero, the policy loss is defined as the KL loss between current policy and improved policy calculated in MCTS.
-        policy_loss = self.kl_loss(torch.log(torch.softmax(policy_logits, dim=1)),
+        # NOTE: use log_softmax, since log(softmax(x)) is -inf when a small probability underflows to 0, and the
+        # KL loss and its gradient then become inf or NaN.
+        policy_log_prob = torch.log_softmax(policy_logits, dim=1)
+        policy_loss = self.kl_loss(policy_log_prob,
                                    torch.from_numpy(improved_policy_batch[:, 0]).to(self._cfg.device).detach().float())
         policy_loss = policy_loss.mean(dim=-1) * mask_batch[:, 0]
         # Output the entropy for experimental observation.
 
-        prob = torch.softmax(policy_logits, dim=-1)
-        policy_entropy = -(prob * prob.log()).sum(-1)
+        policy_entropy = -(policy_log_prob.exp() * policy_log_prob).sum(-1)
 
         value_loss = cross_entropy_loss(value, target_value_categorical[:, 0])
 
@@ -407,14 +409,14 @@ class GumbelMuZeroPolicy(MuZeroPolicy):
             # calculate policy loss for the next ``num_unroll_steps`` unroll steps.
             # NOTE: the +=.
             # ==============================================================
-            policy_loss += self.kl_loss(torch.log(torch.softmax(policy_logits, dim=1)),
+            policy_log_prob = torch.log_softmax(policy_logits, dim=1)
+            policy_loss += self.kl_loss(policy_log_prob,
                                         torch.from_numpy(improved_policy_batch[:, step_k + 1]).to(
                                             self._cfg.device).detach().float()).mean(dim=-1) * mask_batch[:, step_k + 1]
             value_loss += cross_entropy_loss(value, target_value_categorical[:, step_k + 1])
             reward_loss += cross_entropy_loss(reward, target_reward_categorical[:, step_k])
 
-            prob = torch.softmax(policy_logits, dim=-1)
-            policy_entropy += (prob * prob.log()).sum(-1)
+            policy_entropy += -(policy_log_prob.exp() * policy_log_prob).sum(-1)
 
             if self._cfg.monitor_extra_statistics:
                 original_rewards = self.reward_inverse_scalar_transform_handle(reward)
@@ -559,7 +561,7 @@ class GumbelMuZeroPolicy(MuZeroPolicy):
                 # python mcts_tree
                 roots = MCTSPtree.roots(active_collect_env_num, legal_actions)
 
-            roots.prepare(self._cfg.root_noise_weight, noises, reward_roots, list(pred_values), policy_logits, to_play)
+            roots.prepare(self._cfg.root_noise_weight, noises, reward_roots, pred_values.reshape(-1).tolist(), policy_logits, to_play)
             self._mcts_collect.search(roots, self._collect_model, latent_state_roots, to_play)
 
             # list of list, shape: ``{list: batch_size} -> {list: action_space_size}``
@@ -662,7 +664,7 @@ class GumbelMuZeroPolicy(MuZeroPolicy):
             else:
                 # python mcts_tree
                 roots = MCTSPtree.roots(active_eval_env_num, legal_actions)
-            roots.prepare_no_noise(reward_roots, list(pred_values), policy_logits, to_play)
+            roots.prepare_no_noise(reward_roots, pred_values.reshape(-1).tolist(), policy_logits, to_play)
             self._mcts_eval.search(roots, self._eval_model, latent_state_roots, to_play)
 
             # list of list, shape: ``{list: batch_size} -> {list: action_space_size}``
